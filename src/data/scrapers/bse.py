@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
-import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
+
+from src.data.scrapers.dividend import extract_dividend_amount as shared_extract_dividend_amount
 
 log = structlog.get_logger()
 
@@ -31,6 +33,9 @@ _CACHE_MAX_AGE_SECS = 7 * 24 * 60 * 60  # 1 week
 
 _symbol_to_scrip: dict[str, str] = {}
 _scrip_loaded = False
+# Serializes concurrent scrip-map loads to avoid a thundering herd of bhav-copy
+# downloads when many symbols are resolved simultaneously.
+_SCRIP_LOAD_LOCK = asyncio.Lock()
 
 
 async def _load_scrip_codes(cache_file: Path | None = None) -> dict[str, str]:
@@ -45,23 +50,27 @@ async def _load_scrip_codes(cache_file: Path | None = None) -> dict[str, str]:
                 _write_scrip_cache(data, cache_file)
         return data or {}
 
-    if _scrip_loaded:
-        return _symbol_to_scrip
+    async with _SCRIP_LOAD_LOCK:
+        if _scrip_loaded:
+            return _symbol_to_scrip
 
-    data = _read_scrip_cache(_SCRIP_CACHE_FILE)
-    if data is None:
-        data = await _fetch_bse_scrip_codes()
+        data = _read_scrip_cache(_SCRIP_CACHE_FILE)
+        if data is None:
+            data = await _fetch_bse_scrip_codes()
+            if data:
+                _write_scrip_cache(data, _SCRIP_CACHE_FILE)
+
         if data:
-            _write_scrip_cache(data, _SCRIP_CACHE_FILE)
+            _symbol_to_scrip = data
+            log.debug("scrip_codes_loaded", count=len(_symbol_to_scrip))
+            # Mark loaded ONLY when a non-empty mapping was actually obtained —
+            # otherwise a transient fetch failure would permanently poison the
+            # module cache with an empty map.
+            _scrip_loaded = True
+        else:
+            log.warning("scrip_codes_unavailable")
 
-    if data:
-        _symbol_to_scrip = data
-        log.debug("scrip_codes_loaded", count=len(_symbol_to_scrip))
-    else:
-        log.warning("scrip_codes_unavailable")
-
-    _scrip_loaded = True
-    return _symbol_to_scrip
+        return _symbol_to_scrip
 
 
 def _read_scrip_cache(cache_file: Path = _SCRIP_CACHE_FILE) -> dict[str, str] | None:
@@ -201,32 +210,14 @@ def categorize_event(title: str) -> str:
     return "other"
 
 
-_FACE_VALUE_RE = re.compile(
-    r"(?:face\s+value(?:\s+of)?|f\.?v\.?(?:\s+of)?|equity\s+shares?\s+of)"
-    r"\s*[:\-–—=]?\s*(?:(?:of|is)\s+)?(?:rs\.?|re\.?|inr|₹)?\s*[0-9]+(?:\.[0-9]+)?(?:/-)?(?:\s*each)?",
-    re.IGNORECASE,
-)
-_DIVIDEND_PATTERNS = (
-    re.compile(r"(?:rs\.?|inr|₹)\s*([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)", re.IGNORECASE),
-    re.compile(r"([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)\s*(?:/-)?\s*per\s+(?:equity\s+)?share", re.IGNORECASE),
-)
-
-
 def extract_dividend_amount(text: str) -> float | None:
-    """Extract per-share INR dividend amount from BSE announcement text, ignoring face value."""
-    if not text or "dividend" not in text.lower():
-        return None
-    cleaned = _FACE_VALUE_RE.sub(" ", text)
-    for pattern in _DIVIDEND_PATTERNS:
-        match = pattern.search(cleaned)
-        if match:
-            try:
-                val = float(match.group(1).replace(",", ""))
-                if val > 0:
-                    return val
-            except ValueError:
-                continue
-    return None
+    """Extract per-share INR dividend amount from BSE announcement text.
+
+    Delegates to the shared extractor so the parsing rules (face value,
+    aggregate payout stripping, currency context, per-share fallback) can never
+    diverge from ``RiskGuard``'s corporate-action blackout logic.
+    """
+    return shared_extract_dividend_amount(text, require_dividend_keyword=True)
 
 
 # ── Scraper ──────────────────────────────────────────────────────────────────

@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS checkpoint_writes (
     PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx)
 );
 
-CREATE INDEX IF NOT EXISTS idx_checkpoints_parent 
+CREATE INDEX IF NOT EXISTS idx_checkpoints_parent
 ON checkpoints (thread_id, checkpoint_ns, parent_checkpoint_id);
 """
 

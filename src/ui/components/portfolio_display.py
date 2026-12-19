@@ -10,10 +10,10 @@ from src.ui.utils.session import SessionManager
 
 def _format_currency(value: float | None) -> str:
     """Format a numeric value as currency with ₹ symbol.
-    
+
     Args:
         value: The numeric value to format, may be None or NaN
-        
+
     Returns:
         Formatted currency string (₹X,XXX.XX) or "-" if value is missing
     """
@@ -24,10 +24,10 @@ def _format_currency(value: float | None) -> str:
 
 def _format_percentage(value: float | None) -> str:
     """Format a numeric value as percentage with +/- sign.
-    
+
     Args:
         value: The numeric value to format, may be None or NaN
-        
+
     Returns:
         Formatted percentage string (+X.XX% or -X.XX%) or "-" if value is missing
     """

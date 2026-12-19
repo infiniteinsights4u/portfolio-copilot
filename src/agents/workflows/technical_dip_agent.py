@@ -21,6 +21,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
 from src.agents.tools.symbol_tools import extract_symbol
+from src.config.settings import get_settings
 from src.technicals.dip_scanner import DipScanResult, TechnicalDipScanner
 
 logger = structlog.get_logger(__name__)
@@ -108,7 +109,9 @@ async def evaluate_technical_dip_node(
             "steps_completed": ["evaluate_technical_dip"],
         }
 
-    scanner = configurable.get("dip_scanner") or TechnicalDipScanner()
+    scanner: TechnicalDipScanner | None = configurable.get("dip_scanner")
+    if scanner is None:
+        scanner = (configurable.get("settings") or get_settings()).build_dip_scanner()
     result = scanner.evaluate(df, symbol=symbol)
 
     return {

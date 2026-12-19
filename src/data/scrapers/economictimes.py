@@ -250,13 +250,13 @@ class EconomicTimesScraper:
 
         # Try common formats - extract date text once, then try formats sequentially
         date_formats = ["%B %d, %Y", "%b %d, %Y", "%d %b %Y"]
-        
+
         # Patterns to extract potential date strings
         extraction_patterns = [
             r"(\w+ \d{1,2}, \d{4})",  # Month name (full or abbreviated) day, year
             r"(\d{1,2} \w+ \d{4})",   # Day month name year
         ]
-        
+
         # Extract date text using patterns
         extracted_date = None
         for pattern in extraction_patterns:
@@ -264,7 +264,7 @@ class EconomicTimesScraper:
             if match:
                 extracted_date = match.group(1)
                 break
-        
+
         # If we found a date string, try parsing with each format sequentially
         if extracted_date:
             for fmt in date_formats:

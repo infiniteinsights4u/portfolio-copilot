@@ -28,6 +28,7 @@ from src.agents.workflows.technical_dip_agent import (
     create_technical_dip_graph,
     evaluate_technical_dip_node,
 )
+from src.config.settings import get_settings, reset_settings
 from src.data.bhavcopy import (
     BhavcopyDateMismatchError,
     BhavcopyLoader,
@@ -558,7 +559,7 @@ class TestScreenerAdapter:
           <div id="warehouse-data">Sales growth 3Years: + 14.5 % Profit growth 3Years: - 2.5 %</div>
         </body></html>
         """
-        scraper = ScreenerScraper()
+        scraper = ScreenerScraper(fallback_delay_seconds=0.0)
         resp_ok = MagicMock(status_code=200, text=sample_html)
         resp_ok.raise_for_status = MagicMock()
 
@@ -668,6 +669,64 @@ class TestScreenerAdapter:
         with pytest.raises(ScreenerRateLimitError, match="403"):
             await adapter3.get_fundamentals("SBIN")
         assert ledger2.get_screener_cache(COOLDOWN_CACHE_KEY) is not None
+
+    def test_screener_scraper_missing_or_dash_debt_to_equity_is_none(self):
+        scraper = ScreenerScraper()
+        html_missing = """
+        <html><body>
+          <h1 class="margin-0">Missing DE Co</h1>
+          <ul id="top-ratios">
+            <li><span class="name">Stock P/E</span><span class="value">22.5</span></li>
+            <li><span class="name">Industry PE</span><span class="value">28.0</span></li>
+          </ul>
+        </body></html>
+        """
+        data_missing = scraper._parse_html(html_missing, "MISSING")
+        assert data_missing.debt_to_equity is None
+        assert data_missing.sector_peer_pe == 28.0
+
+        html_dash = """
+        <html><body>
+          <h1 class="margin-0">Dash DE Co</h1>
+          <ul id="top-ratios">
+            <li><span class="name">Debt to equity</span><span class="value">—</span></li>
+          </ul>
+        </body></html>
+        """
+        assert scraper._parse_html(html_dash, "DASH").debt_to_equity is None
+
+        html_na = """
+        <html><body>
+          <h1 class="margin-0">NA DE Co</h1>
+          <ul id="top-ratios">
+            <li><span class="name">Debt to equity</span><span class="value">N.A.</span></li>
+          </ul>
+        </body></html>
+        """
+        assert scraper._parse_html(html_na, "NA").debt_to_equity is None
+
+        html_zero = """
+        <html><body>
+          <h1 class="margin-0">Zero DE Co</h1>
+          <ul id="top-ratios">
+            <li><span class="name">Debt to equity</span><span class="value">0.00</span></li>
+          </ul>
+        </body></html>
+        """
+        assert scraper._parse_html(html_zero, "ZERO").debt_to_equity == 0.0
+
+    @pytest.mark.asyncio
+    async def test_screener_adapter_legacy_cache_without_debt_to_equity_defaults_to_none(self, ledger):
+        ledger.set_screener_cache(
+            "LEGACY",
+            {"symbol": "LEGACY", "name": "Legacy Cached Co", "pe_ratio": 19.5, "roe": 18.0},
+            ttl_days=60,
+        )
+        mock_scraper = AsyncMock(spec=ScreenerScraper)
+        adapter = ScreenerAdapter(ledger=ledger, scraper=mock_scraper)
+        data = await adapter.get_fundamentals("LEGACY")
+        assert data.debt_to_equity is None
+        mock_scraper.get_fundamentals.assert_not_called()
 
 
 # =====================================================================
@@ -863,6 +922,201 @@ class TestCleanRoomIndicators:
         assert not np.isnan(res_nan.rsi_14)
         assert not np.isnan(res_nan.dma_200)
 
+    def test_evaluate_rejects_ffill_padded_nan_series(self):
+        scanner = TechnicalDipScanner()
+
+        # 1 real OHLC row + 39 NaN rows -> must reject as < 30 real bars
+        df_one_real = pd.DataFrame(
+            {
+                "OPEN": [100.0] + [np.nan] * 39,
+                "HIGH": [102.0] + [np.nan] * 39,
+                "LOW": [98.0] + [np.nan] * 39,
+                "CLOSE": [101.0] + [np.nan] * 39,
+            }
+        )
+        res_one = scanner.evaluate(df_one_real, symbol="ONEREAL")
+        assert res_one.is_valid_dip is False
+        assert "Insufficient historical bars" in res_one.reasons[0]
+
+        # 35 real CLOSE/OPEN/LOW + only 10 real HIGH + 25 NaN HIGH -> real_bars == 10 < 30
+        df_sparse_high = pd.DataFrame(
+            {
+                "OPEN": [100.0] * 35,
+                "HIGH": [102.0] * 10 + [np.nan] * 25,
+                "LOW": [98.0] * 35,
+                "CLOSE": [101.0] * 35,
+            }
+        )
+        res_sparse = scanner.evaluate(df_sparse_high, symbol="SPARSEH")
+        assert res_sparse.is_valid_dip is False
+        assert "Insufficient historical bars" in res_sparse.reasons[0]
+
+        # 35 real bars + 55 trailing NaNs -> trailing NaNs must NOT fabricate weekly RSI or 200-DMA
+        dates = pd.bdate_range("2026-01-01", periods=90)
+        closes = list(np.linspace(100.0, 120.0, 35)) + [np.nan] * 55
+        df_trailing_nan = pd.DataFrame(
+            {
+                "DATE": dates,
+                "OPEN": closes,
+                "HIGH": [c + 1.0 if not np.isnan(c) else np.nan for c in closes],
+                "LOW": [c - 1.0 if not np.isnan(c) else np.nan for c in closes],
+                "CLOSE": closes,
+            }
+        )
+        res_trail = scanner.evaluate(df_trailing_nan, symbol="TRAILNAN")
+        assert res_trail.weekly_rsi_14 is None
+        assert res_trail.dma_200 == 0.0
+
+    def test_trailing_nans_trimmed_without_corrupting_dip_or_dmas(self):
+        """Trailing NaNs must be trimmed cleanly so they never flip a valid dip or zero 50/200-DMA."""
+        scanner = TechnicalDipScanner()
+
+        # Build a 208-bar valid dip (steady uptrend then pullback + bounce)
+        n = 208
+        base = np.linspace(100.0, 200.0, n)
+        base[202:] = [195.0, 189.0, 185.0, 183.0, 184.5, 187.0]
+        df_valid = pd.DataFrame(
+            {
+                "OPEN": base - 0.5,
+                "HIGH": base + 1.5,
+                "LOW": base - 1.5,
+                "CLOSE": base,
+                "VOLUME": [500000] * n,
+                "DELIV_PER": [50.0] * (n - 1) + [62.0],
+            }
+        )
+        res_clean = scanner.evaluate(df_valid, symbol="TRIMCO")
+        assert res_clean.is_valid_dip is True
+        assert res_clean.rsi_pullback_curl is True
+
+        # Append 1 trailing NaN row -> must match the clean 208-bar result
+        nan_row = pd.DataFrame(
+            {
+                "OPEN": [np.nan],
+                "HIGH": [np.nan],
+                "LOW": [np.nan],
+                "CLOSE": [np.nan],
+                "VOLUME": [np.nan],
+                "DELIV_PER": [np.nan],
+            }
+        )
+        df_plus_1 = pd.concat([df_valid, nan_row], ignore_index=True)
+        res_plus_1 = scanner.evaluate(df_plus_1, symbol="TRIMCO")
+        assert res_plus_1.is_valid_dip is True
+        assert res_plus_1.rsi_pullback_curl is True
+        assert res_plus_1.rsi_14 == res_clean.rsi_14
+        assert res_plus_1.dma_50 == res_clean.dma_50
+        assert res_plus_1.dma_200 == res_clean.dma_200
+
+        # 220 real + 50 trailing NaNs -> dma_50 and dma_200 match 220 real bars (not 0.0)
+        base_220 = np.linspace(100.0, 180.0, 220)
+        df_220 = pd.DataFrame(
+            {
+                "OPEN": base_220 - 0.5,
+                "HIGH": base_220 + 1.0,
+                "LOW": base_220 - 1.0,
+                "CLOSE": base_220,
+            }
+        )
+        res_220 = scanner.evaluate(df_220, symbol="DMA220")
+        nan_50 = pd.DataFrame(
+            {
+                "OPEN": [np.nan] * 50,
+                "HIGH": [np.nan] * 50,
+                "LOW": [np.nan] * 50,
+                "CLOSE": [np.nan] * 50,
+            }
+        )
+        res_220_trail = scanner.evaluate(pd.concat([df_220, nan_50], ignore_index=True), symbol="DMA220")
+        assert res_220_trail.dma_50 == res_220.dma_50
+        assert res_220_trail.dma_200 == res_220.dma_200
+        assert res_220_trail.dma_50 > 0.0
+
+        # 35 real + 180 trailing NaNs -> trimmed to 35 real bars (no fake 215-bar GMMA/HA)
+        base_35 = np.linspace(100.0, 120.0, 35)
+        df_35 = pd.DataFrame(
+            {
+                "OPEN": base_35 - 0.5,
+                "HIGH": base_35 + 1.0,
+                "LOW": base_35 - 1.0,
+                "CLOSE": base_35,
+            }
+        )
+        nan_180 = pd.DataFrame(
+            {
+                "OPEN": [np.nan] * 180,
+                "HIGH": [np.nan] * 180,
+                "LOW": [np.nan] * 180,
+                "CLOSE": [np.nan] * 180,
+            }
+        )
+        res_35 = scanner.evaluate(df_35, symbol="SHORT35")
+        res_35_trail = scanner.evaluate(pd.concat([df_35, nan_180], ignore_index=True), symbol="SHORT35")
+        assert res_35_trail.dma_50 == res_35.dma_50
+        assert res_35_trail.dma_200 == 0.0
+        assert res_35_trail.gmma_trend_bullish == res_35.gmma_trend_bullish
+        assert res_35_trail.ha_bullish == res_35.ha_bullish
+
+    def test_long_interior_nan_gap_does_not_decay_rsi_to_100_or_pass_dip(self):
+        """34 real + 180 interior NaNs + 1 bounce bar must NOT decay Wilder RSI to 100.0 or pass."""
+        pre = [
+            *np.linspace(120.0, 135.0, 22).tolist(),
+            133.0, 131.0, 129.0, 127.0, 125.0, 123.5, 122.0, 121.0, 120.0, 119.5, 119.0, 118.5,
+        ]
+        closes = pre + [np.nan] * 180 + [121.0]
+        rsi_series = calculate_wilder_rsi(pd.Series(closes), period=14)
+        assert float(rsi_series.dropna().iloc[-1]) < 90.0
+
+        df_gap = pd.DataFrame(
+            {
+                "OPEN": [c - 0.5 if not np.isnan(c) else np.nan for c in closes],
+                "HIGH": [c + 1.5 if not np.isnan(c) else np.nan for c in closes],
+                "LOW": [c - 1.5 if not np.isnan(c) else np.nan for c in closes],
+                "CLOSE": closes,
+            }
+        )
+        scanner = TechnicalDipScanner(require_near_support=False)
+        res = scanner.evaluate(df_gap, symbol="GAPCO")
+        assert res.rsi_14 < 90.0
+        assert res.rsi_pullback_curl is False
+        assert res.is_valid_dip is False
+        assert any("Data gap reject" in r for r in res.reasons)
+
+    def test_evaluate_200dma_reasons_wording_within_3pct_band(self):
+        scanner = TechnicalDipScanner()
+        n = 65
+        base = np.full(n, 100.0)
+        # End at 98.0 -> within 3% below 200-DMA (~99.97)
+        base[-1] = 98.0
+        df_band = pd.DataFrame(
+            {
+                "OPEN": base - 0.5,
+                "HIGH": base + 1.0,
+                "LOW": base - 1.0,
+                "CLOSE": base,
+            }
+        )
+        res_band = scanner.evaluate(df_band, symbol="BANDCO")
+        assert res_band.above_200_dma is True
+        joined_band = " ".join(res_band.reasons)
+        assert ">200-DMA" not in joined_band
+        assert "within 3%" in joined_band
+
+        # End at >= dma_200 -> explicit >=200-DMA wording
+        base_above = np.full(n, 100.0)
+        base_above[-1] = 101.0
+        df_above = pd.DataFrame(
+            {
+                "OPEN": base_above - 0.5,
+                "HIGH": base_above + 1.0,
+                "LOW": base_above - 1.0,
+                "CLOSE": base_above,
+            }
+        )
+        res_above = scanner.evaluate(df_above, symbol="ABOVECO")
+        assert res_above.above_200_dma is True
+        assert ">=200-DMA" in " ".join(res_above.reasons)
+
 
 # =====================================================================
 # 5. TechnicalDipAgent LangGraph Workflow Tests
@@ -993,6 +1247,55 @@ class TestTechnicalDipAgentWorkflow:
         assert output["dip_scan_result"] is not None
         assert output["proposed_entry"] == 250.0
 
+    @pytest.mark.asyncio
+    async def test_evaluate_technical_dip_node_uses_get_settings_cli_overrides(self):
+        n = 65
+        base = np.linspace(100.0, 145.0, n)
+        # Controlled dip with ~ -25% drawdown from a spike at bar 40 (outside default [-15, -5])
+        base[53:] = [142.0, 138.0, 134.0, 130.0, 127.0, 125.0, 124.0, 123.5, 123.0, 124.0, 125.5, 127.5]
+        highs = base + 1.5
+        highs[40] = 170.0  # drawdown = (127.5 - 170) / 170 = -25%
+        df = pd.DataFrame(
+            {
+                "OPEN": base - 0.5,
+                "HIGH": highs,
+                "LOW": base - 1.5,
+                "CLOSE": base,
+                "VOLUME": [500000] * n,
+                "DELIV_PER": [50.0] * (n - 1) + [62.0],
+            }
+        )
+        state: TechnicalDipState = {
+            "query": "Scan INFY",
+            "symbol": "INFY",
+            "historical_bars": df,
+            "dip_scan_result": None,
+            "is_valid_dip": False,
+            "proposed_entry": 0.0,
+            "proposed_stop_loss": 0.0,
+            "proposed_target": 0.0,
+            "risk_reward_ratio": 0.0,
+            "reasons": [],
+            "error": None,
+            "steps_completed": [],
+        }
+
+        try:
+            reset_settings()
+            default_out = await evaluate_technical_dip_node(state, config={})
+            assert default_out["is_valid_dip"] is False
+
+            get_settings(
+                force_reload=True,
+                dip_scanner_drawdown_min=-40.0,
+                dip_scanner_drawdown_max=-1.0,
+                dip_scanner_require_near_support=False,
+            )
+            override_out = await evaluate_technical_dip_node(state, config={})
+            assert override_out["is_valid_dip"] is True
+        finally:
+            reset_settings()
+
 
 # =====================================================================
 # 6. BSE Scraper, Adapter & StockEventsAgent Tests
@@ -1061,8 +1364,98 @@ class TestBSEScraperAndAdapter:
         assert extract_dividend_amount(
             "Interim Dividend (F.V.: Re. 1/-) of Rs. 5/-"
         ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend of Rs. 5/- (Face Value: Rs. 10/-)"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend of Rs. 5/- (Face Value Rs. 10/-)"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend (FV = Re. 1/-) of Rs. 5/-"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend of Rs. 5/- (FV=Rs. 10/-)"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend (Re. 1/- F.V.) of Rs. 5/-"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend (Rs. 10/- (F.V.)) of Rs. 5/-"
+        ) == 5.0
+        assert extract_dividend_amount(
+            "Interim Dividend (Rs. 10/- each F.V.) of Rs. 5/-"
+        ) == 5.0
+        assert extract_dividend_amount("Dividend of Rs. 10/- F.V.") is None
+        assert extract_dividend_amount(
+            "Interim Dividend of Rs. 1,250 crore on F.V. Rs. 10/-"
+        ) is None
         assert extract_dividend_amount("Special Dividend ₹12.50") == 12.5
         assert extract_dividend_amount("Board Meeting for Q2 Results") is None
+        # Aggregate crore payout must never mask the explicit per-share amount.
+        assert extract_dividend_amount(
+            "Final Dividend of Rs. 500 crore total payout (Rs. 15 per share)"
+        ) == 15.0
+        assert extract_dividend_amount("F.V.: Re. 1/- interim dividend Rs. 5/-") == 5.0
+        assert extract_dividend_amount("Dividend on equity shares of Rs. 10/- face-value") is None
+        assert extract_dividend_amount("Interim Dividend on equity shares of Rs. 10/- each (Face Value)") is None
+        assert extract_dividend_amount("Dividend of Rs. 10/- each (F.V.)") is None
+        assert extract_dividend_amount("Dividend on shares of face value 10 per share") is None
+        assert extract_dividend_amount("Dividend on shares of F.V. 10/-") is None
+        assert (
+            extract_dividend_amount(
+                "Interim Dividend of Rs. 5/- on equity shares of Rs. 10/- each (Face Value)"
+            )
+            == 5.0
+        )
+        assert (
+            extract_dividend_amount(
+                "Interim Dividend of Rs. 5/- on equity shares of face-value 10 per share"
+            )
+            == 5.0
+        )
+        assert (
+            extract_dividend_amount(
+                "Interim Dividend of Rs. 7.50 on paid-up value Rs. 10/- each"
+            )
+            == 7.5
+        )
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            # Suffix face-value followed by dividend must NOT swallow dividend or leak 10.0
+            ("Dividend on equity shares of Rs. 10/- face value: Rs. 5/- per share", 5.0),
+            ("Interim Dividend on shares of Rs. 10/- face value Rs. 5/- per share", 5.0),
+            ("Dividend on shares of Rs. 10/- face value is Rs. 5/- per share", 5.0),
+            ("Dividend on equity shares of Rs. 10/- F.V. - Rs. 5/- per share", 5.0),
+            ("Interim Dividend on equity shares of Rs. 10/- each F.V. Rs. 5/-", 5.0),
+            ("Interim Dividend on shares of Rs. 10/- each Face Value @ Rs. 5/- per share", 5.0),
+            ("Dividend on equity shares of Rs. 10/- face-value 5 per share", 5.0),
+            # Parenthesized prefix face-value preceded by share denomination
+            ("Dividend on equity shares of Rs. 10/- (Face Value of Rs. 10/-)", None),
+            ("Dividend on equity shares of Rs. 10/- each (F.V. Rs. 10/-)", None),
+            ("Interim Dividend of Rs. 5/- on equity shares of Rs. 10/- (Face Value of Rs. 10/-)", 5.0),
+            ("Interim Dividend of Rs. 5/- on equity shares of Rs. 10/- each (F.V. Rs. 10/-)", 5.0),
+            # Equal dividend and face value must still preserve the dividend
+            ("Interim Dividend of Rs. 5/- (Face Value: Rs. 5/-)", 5.0),
+            ("Interim Dividend of Rs. 5/- per share (Face Value: Rs. 5/-)", 5.0),
+            # "per share" face-value variants & compound connectors
+            ("Dividend on equity shares of face value per share of Rs. 10/-", None),
+            ("Dividend on equity shares of Rs. 10/- per share (Face Value)", None),
+            ("Dividend on equity shares of Rs. 10/- per equity share (F.V.)", None),
+            ("Dividend on equity shares of 10 per share (Face Value)", None),
+            ("Dividend on equity shares of Rs. 10/- each with F.V.", None),
+            ("Interim Dividend of Rs. 5/- on equity shares of Rs. 10/- each with F.V.", 5.0),
+            # Dividend "per share of face value" must NOT be stripped by suffix FV
+            ("Interim Dividend of Rs. 5/- per share of face value Rs. 10/-", 5.0),
+            ("Interim Dividend of Rs. 5/- of face value Rs. 10/-", 5.0),
+            ("Dividend on equity shares of Rs. 10/- of F.V.", None),
+        ],
+    )
+    def test_bse_dividend_suffix_fv_ordering_and_per_share_edge_cases(
+        self, text: str, expected: float | None
+    ):
+        assert extract_dividend_amount(text) == expected
 
     @pytest.mark.asyncio
     async def test_bse_scraper_handles_null_table(self, tmp_path):

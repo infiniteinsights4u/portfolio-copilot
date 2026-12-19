@@ -17,14 +17,14 @@ and position sizing engine for Zerodha CNC equity dip-investing as specified in:
 from __future__ import annotations
 
 import math
-import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
@@ -34,6 +34,7 @@ from src.config.settings import (
     DEFAULT_MAX_RISK_PER_TRADE_PCT,
     DEFAULT_MAX_SECTOR_SIZE_PCT,
 )
+from src.data.scrapers.dividend import extract_dividend_amount as _shared_dividend_amount
 
 if TYPE_CHECKING:
     from src.storage.ledger import SQLiteLedger
@@ -41,27 +42,6 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 VALID_NSE_TICK_SIZES: frozenset[float] = frozenset({0.01, 0.05, 0.10, 0.50, 1.00, 5.00})
-
-_CURRENCY_PREFIX = r"(?<![a-z])(?:₹|rs\.?|re\.|inr)"
-
-_FACE_VALUE_RE = re.compile(
-    rf"(?:(?:face|nominal|paid[\s-]*up)\s+value\s*(?:of|is|@|:|-)?\s*{_CURRENCY_PREFIX}\s*[\d,]+(?:\.\d+)?(?:/-)?"
-    rf"|{_CURRENCY_PREFIX}\s*[\d,]+(?:\.\d+)?(?:/-)?(?:\s*(?:each|of|with|\())?\s*(?:face|nominal|paid[\s-]*up)\s+value\b)",
-    re.IGNORECASE,
-)
-_AGGREGATE_PAYOUT_RE = re.compile(
-    rf"{_CURRENCY_PREFIX}\s*[\d,]+(?:\.\d+)?(?:/-)?\s*(?:crores?|crs?|lakhs?|lacs?|millions?|mns?|billions?|bns?)\b\.?",
-    re.IGNORECASE,
-)
-_DIVIDEND_CONTEXT_RE = re.compile(
-    rf"dividend[^₹\d\n]{{0,30}}?{_CURRENCY_PREFIX}\s*([\d,]+(?:\.\d+)?)",
-    re.IGNORECASE,
-)
-_CURRENCY_AMOUNT_RE = re.compile(
-    rf"{_CURRENCY_PREFIX}\s*([\d,]+(?:\.\d+)?)",
-    re.IGNORECASE,
-)
-
 
 def _is_finite_number(val: Any) -> bool:
     """Return True if val is a finite int/float and not a bool."""
@@ -81,14 +61,14 @@ def _add_rejection(
         rejection_details.append(detail)
 
 
-class GTTStage(str, Enum):
+class GTTStage(StrEnum):
     """GTT Order lifecycle stages."""
 
     STAGE_1_BUY_DIP = "STAGE_1_BUY_DIP"
     STAGE_2_SELL_OCO = "STAGE_2_SELL_OCO"
 
 
-class RejectionReason(str, Enum):
+class RejectionReason(StrEnum):
     """Explicit enum-based rejection reasons emitted by RiskGuard."""
 
     INVALID_TICK_SIZE = "INVALID_TICK_SIZE"
@@ -183,22 +163,30 @@ def _add_trading_days(start_date: date, trading_days: int) -> date:
     return current
 
 
-def _extract_dividend_amount(text: str) -> float | None:
-    """Extract per-share dividend amount from corporate event text, avoiding face-value/aggregate noise."""
-    if not text:
-        return None
-    cleaned = _FACE_VALUE_RE.sub(" ", text)
-    cleaned = _AGGREGATE_PAYOUT_RE.sub(" ", cleaned)
+def _subtract_trading_days(start_date: date, trading_days: int) -> date:
+    """Move start_date back by ``trading_days`` Mon-Fri trading sessions."""
+    if trading_days <= 0:
+        return start_date
+    current = start_date
+    removed = 0
+    while removed < trading_days:
+        current -= timedelta(days=1)
+        if current.weekday() < 5:
+            removed += 1
+    return current
 
-    match = _DIVIDEND_CONTEXT_RE.search(cleaned) or _CURRENCY_AMOUNT_RE.search(cleaned)
-    if not match:
-        return None
-    raw_val = match.group(1).replace(",", "").strip()
-    try:
-        val = float(raw_val)
-    except ValueError:
-        return None
-    return val if math.isfinite(val) and val > 0.0 else None
+
+# IST is the canonical market clock for all blackout-window date math.
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _extract_dividend_amount(text: str) -> float | None:
+    """Extract per-share dividend amount from corporate event text.
+
+    Delegates to the shared extractor so BSE scrapers and RiskGuard can never
+    disagree on face-value vs. aggregate-payout vs. per-share parsing.
+    """
+    return _shared_dividend_amount(text, require_dividend_keyword=False)
 
 
 # ── Data Containers ────────────────────────────────────────────────────────────
@@ -263,6 +251,7 @@ class RiskValidationRequest:
     corporate_events: list[Any] = field(default_factory=list)
     custom_timestamp: float | None = None
     current_date: date | None = None
+    sl_trigger: float | None = None
 
 
 @dataclass
@@ -313,12 +302,13 @@ class RiskGuard:
         tick_size: float,
         lower_circuit: float,
         upper_circuit: float,
+        sl_trigger: float | None = None,
     ) -> OrderGeometry:
         """Compute tick-aligned trigger and limit prices with circuit clamping.
 
         Geometry Rules:
         - Buy Limit: +0.50% above Buy Trigger, rounded to tick.
-        - SL Trigger: Buy Trigger - 2 * ATR, rounded to tick.
+        - SL Trigger: Explicit sl_trigger override or Buy Trigger - 2 * ATR, rounded to tick.
         - SL Limit: -1.50% below SL Trigger, rounded to tick, clamped >= lower_circuit.
         - Target Limit: -0.20% below Target Trigger, rounded to tick, clamped <= upper_circuit.
         """
@@ -326,12 +316,12 @@ class RiskGuard:
         raw_buy_limit = buy_trigger * 1.0050
         buy_limit = round_to_tick(raw_buy_limit, tick_size)
 
-        # 2. SL trigger (2 * ATR dip stop)
-        raw_sl_trigger = buy_trigger - (2.0 * atr)
-        sl_trigger = round_to_tick(raw_sl_trigger, tick_size)
+        # 2. SL trigger (explicit override or 2 * ATR dip stop)
+        raw_sl_trigger = sl_trigger if sl_trigger is not None else buy_trigger - (2.0 * atr)
+        resolved_sl_trigger = round_to_tick(raw_sl_trigger, tick_size)
 
         # 3. SL limit (-1.50% buffer, clamped >= lower_circuit using ceiling tick)
-        raw_sl_limit = sl_trigger * 0.9850
+        raw_sl_limit = resolved_sl_trigger * 0.9850
         sl_limit = round_to_tick(raw_sl_limit, tick_size)
         if sl_limit < lower_circuit:
             sl_limit = round_to_tick(lower_circuit, tick_size, rounding=ROUND_CEILING)
@@ -345,7 +335,7 @@ class RiskGuard:
         return OrderGeometry(
             buy_trigger=round_to_tick(buy_trigger, tick_size),
             buy_limit=buy_limit,
-            sl_trigger=sl_trigger,
+            sl_trigger=resolved_sl_trigger,
             sl_limit=sl_limit,
             target_trigger=round_to_tick(target_trigger, tick_size),
             target_limit=target_limit,
@@ -484,59 +474,40 @@ class RiskGuard:
                     f"{elapsed:.1f}s elapsed < {self.duplicate_window_sec}s window",
                 )
 
-        if self.ledger is not None:
+        if self.ledger is not None and hasattr(self.ledger, "has_recent_gtt_proposal"):
             stage_int = 1 if stage == GTTStage.STAGE_1_BUY_DIP else 2
-            used_fast_check = False
-
-            if now_ts is None and hasattr(self.ledger, "has_recent_gtt_proposal"):
+            # has_recent_gtt_proposal already consults BOTH gtt_proposals and
+            # gtt_audit_log (excluding DELETE/REJECT rows) — no local fallback loop needed.
+            now_iso = datetime.fromtimestamp(ts, tz=UTC).isoformat()
+            try:
                 try:
-                    if self.ledger.has_recent_gtt_proposal(
+                    suppressed = self.ledger.has_recent_gtt_proposal(
+                        sym_upper, stage_int, self.duplicate_window_sec, now_iso=now_iso
+                    )
+                except TypeError:
+                    # Ledger implementations that predate the now_iso keyword.
+                    suppressed = self.ledger.has_recent_gtt_proposal(
                         sym_upper, stage_int, self.duplicate_window_sec
-                    ):
-                        return (
-                            False,
-                            f"Duplicate order suppressed for {tradingsymbol} ({stage.value}) via ledger "
-                            f"within {self.duplicate_window_sec}s window",
-                        )
-                    used_fast_check = True
-                except Exception:
-                    used_fast_check = False
-
-            if not used_fast_check and hasattr(self.ledger, "get_gtt_audit_history"):
-                try:
-                    rows = self.ledger.get_gtt_audit_history(sym_upper)
-                except Exception:
-                    rows = []
-                for row in rows:
-                    try:
-                        if int(row.get("stage", 0)) != stage_int:
-                            continue
-                    except (TypeError, ValueError):
-                        continue
-                    action = str(row.get("action", "")).upper()
-                    status = str(row.get("status", "")).upper()
-                    if action in ("DELETE", "REJECT") or status in (
-                        "REJECTED_BY_USER",
-                        "DELETED",
-                        "DRY_RUN_DELETED",
-                    ):
-                        continue
-                    raw_ts = row.get("timestamp")
-                    if not raw_ts or not isinstance(raw_ts, str):
-                        continue
-                    try:
-                        row_dt = datetime.fromisoformat(raw_ts)
-                    except ValueError:
-                        continue
-                    if row_dt.tzinfo is None:
-                        row_dt = row_dt.replace(tzinfo=UTC)
-                    elapsed = ts - row_dt.timestamp()
-                    if 0.0 <= elapsed < self.duplicate_window_sec:
-                        return (
-                            False,
-                            f"Duplicate order suppressed for {tradingsymbol} ({stage.value}) via ledger: "
-                            f"{elapsed:.1f}s elapsed < {self.duplicate_window_sec}s window",
-                        )
+                    )
+            except Exception as e:
+                # FAIL-CLOSED: unable to verify the dedup window, so suppress
+                # rather than risk a duplicate GTT.
+                logger.exception(
+                    "dedup_ledger_check_failed",
+                    symbol=sym_upper,
+                    stage=stage.value,
+                )
+                return (
+                    False,
+                    f"Duplicate suppression failed closed for {tradingsymbol} ({stage.value}): "
+                    f"ledger dedup check errored ({e})",
+                )
+            if suppressed:
+                return (
+                    False,
+                    f"Duplicate order suppressed for {tradingsymbol} ({stage.value}) via ledger "
+                    f"within {self.duplicate_window_sec}s window",
+                )
 
         return True, None
 
@@ -546,9 +517,29 @@ class RiskGuard:
         stage: GTTStage,
         now_ts: float | None = None,
     ) -> None:
-        """Record timestamp of a successfully validated proposal."""
+        """Record timestamp of a successfully validated proposal.
+
+        Persists the proposal timestamp to the ledger's gtt_proposals table so
+        duplicate suppression survives process restarts and multiple RiskGuard
+        instances. NEVER called from validate_and_size's read-only paths.
+        """
         ts = now_ts if now_ts is not None else time.time()
-        self._recent_proposals[(tradingsymbol.upper(), stage.value)] = ts
+        sym_upper = tradingsymbol.upper()
+        self._recent_proposals[(sym_upper, stage.value)] = ts
+
+        if self.ledger is not None and hasattr(self.ledger, "record_gtt_proposal"):
+            stage_int = 1 if stage == GTTStage.STAGE_1_BUY_DIP else 2
+            now_iso = datetime.fromtimestamp(ts, tz=UTC).isoformat()
+            try:
+                self.ledger.record_gtt_proposal(sym_upper, stage_int, now_iso)
+            except Exception:
+                # In-memory _recent_proposals still guards this process; the
+                # ledger write only extends suppression across restarts.
+                logger.exception(
+                    "record_gtt_proposal_ledger_failed",
+                    symbol=sym_upper,
+                    stage=stage.value,
+                )
 
     def check_corporate_actions_blackout(
         self,
@@ -565,16 +556,20 @@ class RiskGuard:
         - Extraordinary dividends exceeding 2.0% of market price.
         """
         if current_date is None:
-            today = date.today()
+            today = datetime.now(IST).date()
         elif isinstance(current_date, datetime):
             today = current_date.date()
         else:
             today = current_date
 
         cutoff_date = _add_trading_days(today, blackout_days)
+        # BSE feeds carry filing dates (NEWS_DT); cap the backward grace to 5
+        # trading days so stale filings (e.g. a results announcement filed 25
+        # days ago) can never trigger a blackout.
+        lookback_floor = _subtract_trading_days(today, 5)
         reasons: list[str] = []
 
-        def _ev_get(ev_obj: Any, key: str, default: Any = None) -> Any:
+        def _ev_get(ev_obj: Any, key: str, default: Any | None = None) -> Any:
             if isinstance(ev_obj, Mapping):
                 return ev_obj.get(key, default)
             return getattr(ev_obj, key, default)
@@ -601,8 +596,10 @@ class RiskGuard:
                             except ValueError:
                                 continue
 
-            # Ignore events outside the forward blackout window if date is present
-            if ev_date is not None and (ev_date < today or ev_date > cutoff_date):
+            # Ignore events dated beyond the forward blackout window or older
+            # than the 5-trading-day filing grace. Events whose date may be a
+            # future ex_date inside the forward window get full treatment.
+            if ev_date is not None and (ev_date < lookback_floor or ev_date > cutoff_date):
                 continue
 
             category = str(_ev_get(ev, "category") or _ev_get(ev, "event_type") or "").lower()
@@ -766,6 +763,10 @@ class RiskGuard:
             pre_geom_errors.append(f"ATR ({request.atr!r}) must be finite and > 0")
         if not _is_finite_number(request.buy_trigger) or request.buy_trigger <= 0.0:
             pre_geom_errors.append(f"buy_trigger ({request.buy_trigger!r}) must be finite and > 0")
+        if request.sl_trigger is not None and (
+            not _is_finite_number(request.sl_trigger) or request.sl_trigger <= 0.0
+        ):
+            pre_geom_errors.append(f"sl_trigger ({request.sl_trigger!r}) must be finite and > 0")
         if (
             not _is_finite_number(request.lower_circuit_limit)
             or not _is_finite_number(request.upper_circuit_limit)
@@ -902,6 +903,7 @@ class RiskGuard:
             tick_size=tick,
             lower_circuit=request.lower_circuit_limit,
             upper_circuit=request.upper_circuit_limit,
+            sl_trigger=request.sl_trigger,
         )
 
         # Clause 1.6 Proximity Check on tick-rounded Buy Trigger vs CMP
@@ -1020,46 +1022,125 @@ class RiskGuard:
                     f"Sized quantity is 0 (risk_cap_qty={sizing.risk_cap_qty}, capital_cap_qty={sizing.capital_cap_qty})",
                 )
 
-            # Optional SQLiteLedger fallbacks for pending buy cash & stock commits (read-only)
+            # Optional SQLiteLedger fallbacks for pending buy cash, stock & sector commits (read-only)
             effective_pending_buy_cash = request.total_pending_buy_cash
             effective_pending_stock = request.pending_stock_commits
+            effective_pending_sector = request.pending_sector_commits
             if self.ledger is not None:
                 if pending_cash_valid and effective_pending_buy_cash == 0.0 and hasattr(
                     self.ledger, "get_total_pending_buy_cash"
                 ):
                     try:
                         effective_pending_buy_cash = float(self.ledger.get_total_pending_buy_cash())
-                    except Exception:
-                        pass
-                    if not _is_finite_number(effective_pending_buy_cash) or effective_pending_buy_cash < 0.0:
+                    except Exception as e:
+                        # FAIL-CLOSED: a ledger read error must never silently
+                        # zero out pending-GTT cash reservations on a wired DB.
+                        logger.exception("ledger_pending_cash_read_failed")
                         pending_cash_valid = False
                         _add_rejection(
                             rejection_reasons,
                             rejection_details,
                             RejectionReason.INSUFFICIENT_CASH_PENDING_GTT,
-                            f"Ledger total_pending_buy_cash ({effective_pending_buy_cash!r}) must be finite and >= 0",
+                            f"Ledger read of pending GTT cash commitment failed; failing closed ({e})",
                         )
-                if pending_stock_valid and effective_pending_stock == 0.0 and hasattr(
-                    self.ledger, "get_pending_buy_commits"
-                ):
+                    else:
+                        if not _is_finite_number(effective_pending_buy_cash) or effective_pending_buy_cash < 0.0:
+                            pending_cash_valid = False
+                            _add_rejection(
+                                rejection_reasons,
+                                rejection_details,
+                                RejectionReason.INSUFFICIENT_CASH_PENDING_GTT,
+                                f"Ledger total_pending_buy_cash ({effective_pending_buy_cash!r}) must be finite and >= 0",
+                            )
+                need_stock_ledger = (
+                    pending_stock_valid
+                    and effective_pending_stock == 0.0
+                    and hasattr(self.ledger, "get_pending_buy_commits")
+                )
+                req_sector_clean = (
+                    request.sector.strip().lower()
+                    if isinstance(request.sector, str) and request.sector.strip()
+                    else ""
+                )
+                need_sector_ledger = (
+                    pending_sector_valid
+                    and effective_pending_sector == 0.0
+                    and bool(req_sector_clean)
+                    and hasattr(self.ledger, "get_pending_buy_commits")
+                )
+                if need_stock_ledger or need_sector_ledger:
                     try:
                         commits = self.ledger.get_pending_buy_commits()
-                        sym_upper = request.tradingsymbol.upper()
-                        effective_pending_stock = sum(
-                            float(c.get("allocated_cash", 0.0))
-                            for c in commits
-                            if str(c.get("tradingsymbol", "")).upper() == sym_upper
-                        )
-                    except Exception:
-                        pass
-                    if not _is_finite_number(effective_pending_stock) or effective_pending_stock < 0.0:
-                        pending_stock_valid = False
-                        _add_rejection(
-                            rejection_reasons,
-                            rejection_details,
-                            RejectionReason.CAPITAL_CAP_EXCEEDED,
-                            f"Ledger pending_stock_commits ({effective_pending_stock!r}) must be finite and >= 0",
-                        )
+                    except Exception as e:
+                        # FAIL-CLOSED: a ledger read error must never silently
+                        # bypass the 10% single-stock or 25% sector concentration cap.
+                        logger.exception("ledger_pending_commits_read_failed")
+                        if need_stock_ledger:
+                            pending_stock_valid = False
+                            _add_rejection(
+                                rejection_reasons,
+                                rejection_details,
+                                RejectionReason.CAPITAL_CAP_EXCEEDED,
+                                f"Ledger read of pending stock commits failed; failing closed ({e})",
+                            )
+                        if need_sector_ledger:
+                            pending_sector_valid = False
+                            _add_rejection(
+                                rejection_reasons,
+                                rejection_details,
+                                RejectionReason.SECTOR_CAP_EXCEEDED,
+                                f"Ledger read of pending sector commits failed; failing closed ({e})",
+                            )
+                    else:
+                        if need_stock_ledger:
+                            sym_upper = request.tradingsymbol.upper()
+                            try:
+                                effective_pending_stock = sum(
+                                    float(c.get("allocated_cash", 0.0))
+                                    for c in commits
+                                    if str(c.get("tradingsymbol", "")).upper() == sym_upper
+                                )
+                            except (TypeError, ValueError) as e:
+                                pending_stock_valid = False
+                                _add_rejection(
+                                    rejection_reasons,
+                                    rejection_details,
+                                    RejectionReason.CAPITAL_CAP_EXCEEDED,
+                                    f"Ledger pending_stock_commits invalid ({e})",
+                                )
+                            else:
+                                if not _is_finite_number(effective_pending_stock) or effective_pending_stock < 0.0:
+                                    pending_stock_valid = False
+                                    _add_rejection(
+                                        rejection_reasons,
+                                        rejection_details,
+                                        RejectionReason.CAPITAL_CAP_EXCEEDED,
+                                        f"Ledger pending_stock_commits ({effective_pending_stock!r}) must be finite and >= 0",
+                                    )
+                        if need_sector_ledger:
+                            try:
+                                effective_pending_sector = sum(
+                                    float(c.get("allocated_cash", 0.0))
+                                    for c in commits
+                                    if str(c.get("sector") or "").strip().lower() == req_sector_clean
+                                )
+                            except (TypeError, ValueError) as e:
+                                pending_sector_valid = False
+                                _add_rejection(
+                                    rejection_reasons,
+                                    rejection_details,
+                                    RejectionReason.SECTOR_CAP_EXCEEDED,
+                                    f"Ledger pending_sector_commits invalid ({e})",
+                                )
+                            else:
+                                if not _is_finite_number(effective_pending_sector) or effective_pending_sector < 0.0:
+                                    pending_sector_valid = False
+                                    _add_rejection(
+                                        rejection_reasons,
+                                        rejection_details,
+                                        RejectionReason.SECTOR_CAP_EXCEEDED,
+                                        f"Ledger pending_sector_commits ({effective_pending_sector!r}) must be finite and >= 0",
+                                    )
 
             # Concentration Caps Verification
             new_order_val = sizing.capital_deployed_inr
@@ -1085,7 +1166,7 @@ class RiskGuard:
             if capital_valid and sector_val_valid and pending_sector_valid:
                 total_sector_exposure = (
                     request.existing_sector_value
-                    + request.pending_sector_commits
+                    + effective_pending_sector
                     + new_order_val
                 )
                 max_sector_val = request.portfolio_capital * self.max_sector_pct
@@ -1237,6 +1318,11 @@ class RiskGuard:
         else:
             buy_entry = request.cmp
 
+        if request.sl_trigger is not None and (
+            not _is_finite_number(request.sl_trigger) or request.sl_trigger <= 0.0
+        ):
+            pre_geom_errors.append(f"sl_trigger ({request.sl_trigger!r}) must be finite and > 0")
+
         if request.target_trigger is not None:
             if not _is_finite_number(request.target_trigger) or request.target_trigger <= 0.0:
                 pre_geom_errors.append(
@@ -1276,6 +1362,7 @@ class RiskGuard:
             tick_size=tick,
             lower_circuit=request.lower_circuit_limit,
             upper_circuit=request.upper_circuit_limit,
+            sl_trigger=request.sl_trigger,
         )
 
         # Verify Tick Alignment on all Stage-2 legs

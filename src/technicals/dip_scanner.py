@@ -34,11 +34,14 @@ def calculate_wilder_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     Returns:
         Series of RSI values [0.0, 100.0].
     """
-    clean_close = pd.to_numeric(close, errors="coerce").ffill()
-    if len(clean_close) < period + 1 or clean_close.isna().any():
-        if len(clean_close.dropna()) < period + 1:
-            return pd.Series(np.nan, index=close.index)
-        clean_close = clean_close.bfill()
+    c_num = pd.to_numeric(close, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    valid_mask = c_num.notna()
+    valid_pos = np.flatnonzero(valid_mask.to_numpy())
+    # Validate the REAL non-null bar count BEFORE computing indicators so padded
+    # series or long interior NaN gaps cannot synthesize flat zero-delta bars.
+    if len(valid_pos) < period + 1:
+        return pd.Series(np.nan, index=close.index, dtype=float)
+    clean_close = c_num.iloc[valid_pos].reset_index(drop=True)
 
     delta = clean_close.diff()
     gain = delta.clip(lower=0.0)
@@ -72,7 +75,9 @@ def calculate_wilder_rsi(close: pd.Series, period: int = 14) -> pd.Series:
             rs = gg / gl
             rsi[i] = 100.0 - (100.0 / (1.0 + rs))
 
-    return pd.Series(rsi, index=close.index)
+    out = pd.Series(np.nan, index=close.index, dtype=float)
+    out.iloc[valid_pos] = rsi
+    return out
 
 
 def calculate_wilder_atr(
@@ -86,15 +91,18 @@ def calculate_wilder_atr(
     TR = max(High - Low, abs(High - PrevClose), abs(Low - PrevClose))
     ATR = Wilder EMA of TR.
     """
-    clean_high = pd.to_numeric(high, errors="coerce").ffill()
-    clean_low = pd.to_numeric(low, errors="coerce").ffill()
-    clean_close = pd.to_numeric(close, errors="coerce").ffill()
-    if len(clean_close.dropna()) < period + 1:
-        return pd.Series(np.nan, index=close.index)
-    if clean_close.isna().any():
-        clean_high = clean_high.bfill()
-        clean_low = clean_low.bfill()
-        clean_close = clean_close.bfill()
+    h_num = pd.to_numeric(high, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    l_num = pd.to_numeric(low, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    c_num = pd.to_numeric(close, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    valid_mask = h_num.notna() & l_num.notna() & c_num.notna()
+    valid_pos = np.flatnonzero(valid_mask.to_numpy())
+    # Validate the REAL non-null OHLC bar count without ffill — NaN-padded
+    # highs/lows or long interior gaps must not synthesize zero-range flat bars.
+    if len(valid_pos) < period + 1:
+        return pd.Series(np.nan, index=close.index, dtype=float)
+    clean_high = h_num.iloc[valid_pos].reset_index(drop=True)
+    clean_low = l_num.iloc[valid_pos].reset_index(drop=True)
+    clean_close = c_num.iloc[valid_pos].reset_index(drop=True)
 
     prev_close = clean_close.shift(1)
     tr1 = clean_high - clean_low
@@ -109,7 +117,9 @@ def calculate_wilder_atr(
     for i in range(period + 1, len(clean_close)):
         atr[i] = (atr[i - 1] * (period - 1) + tr.iloc[i]) / period
 
-    return pd.Series(atr, index=close.index)
+    out = pd.Series(np.nan, index=close.index, dtype=float)
+    out.iloc[valid_pos] = atr
+    return out
 
 
 def resample_weekly_close(df: pd.DataFrame, close: pd.Series) -> pd.Series:
@@ -249,10 +259,22 @@ class TechnicalDipScanner:
 
     def check_rsi_pullback_curl(self, rsi: pd.Series) -> tuple[bool, str]:
         """Detect if RSI was recently in the dip zone [30, 42] and is now curling upward."""
-        valid_rsi = rsi.dropna()
-        if len(valid_rsi) < 3:
+        num_rsi = pd.to_numeric(rsi, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        valid_pos = np.flatnonzero(num_rsi.notna().to_numpy())
+        if len(valid_pos) < 3:
             return False, "Insufficient RSI history"
 
+        # Trim only trailing NaNs up to the last valid RSI observation, then verify
+        # continuity in the lookback tail so long interior gaps cannot bridge a
+        # pre-gap dip value directly to a post-gap bounce bar.
+        trimmed_rsi = num_rsi.iloc[: int(valid_pos[-1]) + 1]
+        tail_window = trimmed_rsi.iloc[-self.lookback_bars :]
+        if int(tail_window.notna().sum()) < 2 or int(tail_window.isna().sum()) > 2:
+            return False, "Insufficient recent RSI continuity (gap in lookback window)"
+        if len(trimmed_rsi) >= 2 and pd.isna(trimmed_rsi.iloc[-2]):
+            return False, "Insufficient recent RSI continuity (missing prior bar)"
+
+        valid_rsi = trimmed_rsi.dropna()
         recent_rsi = valid_rsi.iloc[-self.lookback_bars :]
         in_zone = bool(((recent_rsi >= self.rsi_min) & (recent_rsi <= self.rsi_max)).any())
 
@@ -301,22 +323,43 @@ class TechnicalDipScanner:
         clean_symbol = symbol.strip().upper()
         cols = {c.upper(): c for c in df.columns}
 
-        close = pd.to_numeric(df[cols["CLOSE"]], errors="coerce").ffill()
-        high = pd.to_numeric(df[cols["HIGH"]], errors="coerce").ffill()
-        low = pd.to_numeric(df[cols["LOW"]], errors="coerce").ffill()
-        open_p = pd.to_numeric(df[cols["OPEN"]], errors="coerce").ffill()
+        raw_close = pd.to_numeric(df[cols["CLOSE"]], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        raw_high = pd.to_numeric(df[cols["HIGH"]], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        raw_low = pd.to_numeric(df[cols["LOW"]], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        raw_open = pd.to_numeric(df[cols["OPEN"]], errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-        valid_mask = close.notna() & high.notna() & low.notna() & open_p.notna()
-        close = close[valid_mask]
-        high = high[valid_mask]
-        low = low[valid_mask]
-        open_p = open_p[valid_mask]
+        raw_valid_ohlc = raw_close.notna() & raw_high.notna() & raw_low.notna() & raw_open.notna()
+        valid_positions = np.flatnonzero(raw_valid_ohlc.to_numpy())
+        real_bars = len(valid_positions)
 
-        if len(close) < 30 or float(close.iloc[-1]) <= 0:
+        if real_bars > 0:
+            first_pos = int(valid_positions[0])
+            last_pos = int(valid_positions[-1])
+            df_span = df.iloc[first_pos : last_pos + 1]
+            span_valid_mask = raw_valid_ohlc.iloc[first_pos : last_pos + 1]
+            raw_close_span = raw_close.iloc[first_pos : last_pos + 1]
+            raw_high_span = raw_high.iloc[first_pos : last_pos + 1]
+            raw_low_span = raw_low.iloc[first_pos : last_pos + 1]
+            raw_open_span = raw_open.iloc[first_pos : last_pos + 1]
+        else:
+            df_span = df.iloc[0:0]
+            span_valid_mask = raw_valid_ohlc.iloc[0:0]
+            raw_close_span = raw_close.iloc[0:0]
+            raw_high_span = raw_high.iloc[0:0]
+            raw_low_span = raw_low.iloc[0:0]
+            raw_open_span = raw_open.iloc[0:0]
+
+        close_real = raw_close_span[span_valid_mask]
+        high_real = raw_high_span[span_valid_mask]
+        low_real = raw_low_span[span_valid_mask]
+        open_real = raw_open_span[span_valid_mask]
+        df_real = df_span.loc[span_valid_mask]
+
+        if real_bars < 30 or float(close_real.iloc[-1]) <= 0:
             return DipScanResult(
                 symbol=clean_symbol,
                 is_valid_dip=False,
-                last_price=float(close.iloc[-1]) if len(close) else 0.0,
+                last_price=float(close_real.iloc[-1]) if real_bars else 0.0,
                 rsi_14=0.0,
                 rsi_pullback_curl=False,
                 atr_14=0.0,
@@ -336,15 +379,28 @@ class TechnicalDipScanner:
                 reasons=["Insufficient historical bars (< 30) for reliable indicators"],
             )
 
-        last_price = float(close.iloc[-1])
+        interior_missing = len(span_valid_mask) - real_bars
+        max_consecutive_missing = 0
+        if interior_missing > 0:
+            cur_run = 0
+            for is_ok in span_valid_mask.to_numpy():
+                if not is_ok:
+                    cur_run += 1
+                    if cur_run > max_consecutive_missing:
+                        max_consecutive_missing = cur_run
+                else:
+                    cur_run = 0
+        gap_ok = (max_consecutive_missing <= 5) and (interior_missing / len(span_valid_mask) <= 0.2)
+
+        last_price = float(close_real.iloc[-1])
 
         # 1. Daily & Weekly RSI(14) & Pullback-Curl
-        rsi_series = calculate_wilder_rsi(close, period=14)
+        rsi_series = calculate_wilder_rsi(raw_close_span, period=14)
         valid_rsi = rsi_series.dropna()
         current_rsi = float(valid_rsi.iloc[-1]) if not valid_rsi.empty else 50.0
         rsi_ok, rsi_msg = self.check_rsi_pullback_curl(rsi_series)
 
-        weekly_close = resample_weekly_close(df.loc[valid_mask], close)
+        weekly_close = resample_weekly_close(df_real, close_real)
         weekly_rsi_series = calculate_wilder_rsi(weekly_close, period=14)
         weekly_valid = weekly_rsi_series.dropna()
         weekly_rsi_val = round(float(weekly_valid.iloc[-1]), 2) if not weekly_valid.empty else None
@@ -355,14 +411,14 @@ class TechnicalDipScanner:
             weekly_rsi_msg = "Insufficient weekly history for weekly RSI(14)"
 
         # 2. Wilder ATR(14)
-        atr_series = calculate_wilder_atr(high, low, close, period=14)
+        atr_series = calculate_wilder_atr(raw_high_span, raw_low_span, raw_close_span, period=14)
         valid_atr = atr_series.dropna()
         current_atr = float(valid_atr.iloc[-1]) if not valid_atr.empty else (last_price * 0.02)
 
         # 3. Moving Averages (50 & 200 DMA) with NaN / zero guards
-        dma_50_raw = close.rolling(50, min_periods=20).mean().iloc[-1]
+        dma_50_raw = close_real.rolling(50, min_periods=20).mean().iloc[-1]
         dma_50 = float(dma_50_raw) if not pd.isna(dma_50_raw) else 0.0
-        dma_200_raw = close.rolling(200, min_periods=50).mean().iloc[-1]
+        dma_200_raw = close_real.rolling(200, min_periods=50).mean().iloc[-1]
         has_dma_200 = not pd.isna(dma_200_raw) and float(dma_200_raw) > 0
         dma_200 = float(dma_200_raw) if has_dma_200 else 0.0
         above_200_dma = bool(last_price >= (dma_200 * 0.97)) if has_dma_200 else False
@@ -372,17 +428,17 @@ class TechnicalDipScanner:
         near_support = bool(near_dma_50 or near_dma_200)
 
         # 4. GMMA Ribbons
-        gmma = calculate_gmma(close)
+        gmma = calculate_gmma(close_real)
         gmma_ok, gmma_msg = self.check_gmma_trend(gmma)
 
         # 5. Heikin-Ashi
-        ha_df = calculate_heikin_ashi(open_p, high, low, close)
+        ha_df = calculate_heikin_ashi(open_real, high_real, low_real, close_real)
         ha_close_last = ha_df["HA_Close"].iloc[-1]
         ha_open_last = ha_df["HA_Open"].iloc[-1]
         ha_bullish = bool(ha_close_last >= ha_open_last)
 
         # 6. 52-Week Drawdown
-        high_52w_raw = high.rolling(min(len(high), 252)).max().iloc[-1]
+        high_52w_raw = high_real.rolling(min(len(high_real), 252), min_periods=1).max().iloc[-1]
         if pd.isna(high_52w_raw) or float(high_52w_raw) <= 0:
             drawdown_52w_pct = 0.0
         else:
@@ -391,8 +447,8 @@ class TechnicalDipScanner:
 
         # 7. Delivery % Check (must meet or exceed 20-day rolling average; no >=40% bypass)
         delivery_col = cols.get("DELIV_PER")
-        if delivery_col and delivery_col in df:
-            deliv_s = pd.to_numeric(df.loc[valid_mask, delivery_col], errors="coerce")
+        if delivery_col and delivery_col in df_real:
+            deliv_s = pd.to_numeric(df_real[delivery_col], errors="coerce")
             if deliv_s.dropna().empty:
                 current_deliv = 0.0
                 deliv_ok = True
@@ -425,10 +481,12 @@ class TechnicalDipScanner:
 
         if not has_dma_200:
             reasons.append("200-DMA unavailable (< 50 bars); relying on GMMA trend ribbon")
+        elif last_price >= dma_200:
+            reasons.append(f"Price ₹{last_price} in long-term uptrend (>=200-DMA ₹{dma_200:.1f})")
         elif above_200_dma:
-            reasons.append(f"Price ₹{last_price} in long-term uptrend (>200-DMA ₹{dma_200:.1f})")
+            reasons.append(f"Price ₹{last_price} holding near 200-DMA support (within 3% of ₹{dma_200:.1f})")
         else:
-            reasons.append(f"Price ₹{last_price} broken below 200-DMA ₹{dma_200:.1f}")
+            reasons.append(f"Price ₹{last_price} broken >3% below 200-DMA ₹{dma_200:.1f}")
 
         if not near_support:
             reasons.append(f"Price ₹{last_price} not within 5% of 50-DMA/200-DMA support")
@@ -446,16 +504,23 @@ class TechnicalDipScanner:
                 f"52W drawdown {drawdown_52w_pct:.1f}% outside target range [{dd_low:.1f}%, {dd_high:.1f}%]"
             )
 
-        if delivery_col and delivery_col in df and not deliv_s.dropna().empty:
+        if delivery_col and delivery_col in df_real and not deliv_s.dropna().empty:
             if deliv_ok:
                 reasons.append(f"Delivery {current_deliv:.1f}% satisfies 20-day accumulation threshold")
             else:
                 reasons.append(f"Delivery {current_deliv:.1f}% below 20-day average accumulation threshold")
 
+        if not gap_ok:
+            reasons.append(
+                f"Data gap reject: {max_consecutive_missing} consecutive missing OHLC bars "
+                f"({interior_missing} total interior NaNs)"
+            )
+
         # Master dip validation rule (Gate 3)
         uptrend_ok = (above_200_dma and gmma_ok) if has_dma_200 else gmma_ok
         is_valid = bool(
-            rsi_ok
+            gap_ok
+            and rsi_ok
             and (not self.require_weekly_rsi or weekly_rsi_ok)
             and uptrend_ok
             and (not self.require_near_support or near_support)

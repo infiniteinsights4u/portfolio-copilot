@@ -13,6 +13,7 @@ Tests:
    and repo hygiene (src/lyzr.py removed, structlog in ingestion.py).
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -41,7 +42,9 @@ from src.broker.kite_mcp_client import (
     IST,
     PROHIBITED_TOOLS,
     AuthenticationError,
+    KiteBrokerError,
     KiteMCPClient,
+    KiteMCPSessionError,
     ProhibitedToolError,
     ToolCallInterceptor,
     extract_tool_result_text,
@@ -291,6 +294,72 @@ class TestKiteMCPClientHardening:
         assert sleep_calls == [0.1, 0.2]
 
     @pytest.mark.asyncio
+    async def test_interceptor_no_retry_on_deterministic_errors_with_price_like_codes(
+        self, monkeypatch
+    ):
+        """Prices like '522.00' and IDs like '42910' must NOT look like HTTP 522/429."""
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(sec: float) -> None:
+            sleep_calls.append(sec)
+
+        monkeypatch.setattr("src.broker.kite_mcp_client.asyncio.sleep", fake_sleep)
+        attempts = 0
+
+        def price_noise(_args):
+            nonlocal attempts
+            attempts += 1
+            return CallToolResult(
+                content=[
+                    TextContent(
+                        type="text",
+                        text="Order 42910 rejected: last traded price 522.00 exceeds circuit",
+                    )
+                ],
+                isError=True,
+            )
+
+        fake_session = _FakeClientSession(
+            _build_full_upstream_tools(),
+            responses={"get_orders": price_noise},
+        )
+        interceptor = ToolCallInterceptor(max_retries=3, initial_backoff_sec=0.1, backoff_multiplier=2.0)
+        client = KiteMCPClient(interceptor=interceptor, mcp_client=_FakeMultiServerMCPClient(fake_session))
+
+        async with client:
+            # Deterministic isError surfaces as KiteBrokerError WITHOUT any retry.
+            with pytest.raises(KiteBrokerError, match=r"522\.00"):
+                await client.call_tool("get_orders")
+
+        assert attempts == 1
+        assert sleep_calls == []
+
+    def test_transient_code_regex_requires_explicit_http_context(self):
+        """Bare integers (prices/quantities/IDs) must never look like HTTP status codes."""
+        from src.broker.kite_mcp_client import _TRANSIENT_CODE_RE
+
+        negatives = [
+            "Order 42910 rejected: last traded price 522.00 exceeds circuit",
+            "Trigger price 522 cannot equal CMP",
+            "Insufficient holdings: 429",
+            "price Rs. 1522.50 and 42900 lots",
+            "Invalid quantity 522 for INFY",
+        ]
+        positives = [
+            "HTTP 429 too many requests",
+            "HTTP 522 cloudflare timeout",
+            "HTTP/1.1 522 origin unreachable",
+            "status: 522",
+            "status code=503 unavailable",
+            "error code: 429",
+            "upstream returned 502",
+        ]
+        for text in negatives:
+            assert _TRANSIENT_CODE_RE.search(text) is None, f"false positive: {text!r}"
+        for text in positives:
+            assert _TRANSIENT_CODE_RE.search(text) is not None, f"false negative: {text!r}"
+
+    @pytest.mark.asyncio
     async def test_interceptor_auth_error_resets_login_and_ignores_bare_session_word(self):
         def auth_fail(_args):
             return CallToolResult(
@@ -304,11 +373,18 @@ class TestKiteMCPClientHardening:
                 isError=True,
             )
 
+        def non_auth_session_terminated(_args):
+            return CallToolResult(
+                content=[TextContent(type="text", text="Market post-market session terminated")],
+                isError=True,
+            )
+
         fake_session = _FakeClientSession(
             _build_full_upstream_tools(),
             responses={
                 "get_holdings": auth_fail,
                 "get_orders": non_auth_session_err,
+                "get_margins": non_auth_session_terminated,
             },
         )
         client = KiteMCPClient(mcp_client=_FakeMultiServerMCPClient(fake_session))
@@ -320,9 +396,264 @@ class TestKiteMCPClientHardening:
                 await client.get_holdings()
             assert client._logged_in is False
 
-            # Bare word "session" in non-auth context must NOT raise AuthenticationError
-            orders_text = await client.call_tool("get_orders")
-            assert "post-market session closed" in orders_text
+            # Bare word "session" in non-auth context must raise KiteBrokerError,
+            # NOT AuthenticationError (must not reset login) or KiteMCPSessionError
+            client.mark_logged_in()
+            with pytest.raises(KiteBrokerError, match="post-market session closed"):
+                await client.call_tool("get_orders")
+            assert client._logged_in is True
+            assert client._connected is True
+
+            with pytest.raises(KiteBrokerError, match="post-market session terminated"):
+                await client.call_tool("get_margins")
+            assert client._logged_in is True
+            assert client._connected is True
+
+    @pytest.mark.asyncio
+    async def test_interceptor_write_tool_does_not_retry_transient_is_error(self, monkeypatch):
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(sec: float) -> None:
+            sleep_calls.append(sec)
+
+        monkeypatch.setattr("src.broker.kite_mcp_client.asyncio.sleep", fake_sleep)
+        attempts = 0
+
+        def transient_write_fail(_args):
+            nonlocal attempts
+            attempts += 1
+            return CallToolResult(
+                content=[TextContent(type="text", text="HTTP 429 too many requests")],
+                isError=True,
+            )
+
+        fake_session = _FakeClientSession(
+            _build_full_upstream_tools(),
+            responses={"place_gtt_order": transient_write_fail},
+        )
+        interceptor = ToolCallInterceptor(max_retries=3, initial_backoff_sec=0.1, backoff_multiplier=2.0)
+        client = KiteMCPClient(interceptor=interceptor, mcp_client=_FakeMultiServerMCPClient(fake_session))
+
+        async with client:
+            with pytest.raises(RuntimeError, match="MCP transient error on 'place_gtt_order'"):
+                await client.place_gtt_order(
+                    tradingsymbol="INFY",
+                    exchange="NSE",
+                    transaction_type="BUY",
+                    trigger_type="single",
+                    trigger_values=[1460.0],
+                    limit_prices=[1467.3],
+                    quantities=[10],
+                )
+
+        assert attempts == 1
+        assert sleep_calls == []
+
+    @pytest.mark.asyncio
+    async def test_interceptor_execute_with_retry_retries_is_error_with_backoff(self, monkeypatch):
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(sec: float) -> None:
+            sleep_calls.append(sec)
+
+        monkeypatch.setattr("src.broker.kite_mcp_client.asyncio.sleep", fake_sleep)
+        attempts = 0
+
+        async def call_fn(_tool_name: str, _args: dict[str, Any]):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return CallToolResult(
+                    content=[TextContent(type="text", text="HTTP 429 too many requests")],
+                    isError=True,
+                )
+            if attempts == 2:
+                return CallToolResult(
+                    content=[TextContent(type="text", text="HTTP 522 cloudflare timeout")],
+                    isError=True,
+                )
+            return CallToolResult(
+                content=[TextContent(type="text", text='[{"id": 202}]')],
+                isError=False,
+            )
+
+        interceptor = ToolCallInterceptor(max_retries=3, initial_backoff_sec=0.1, backoff_multiplier=2.0)
+        res = await interceptor.execute_with_retry(call_fn, "get_gtts", {})
+        assert extract_tool_result_text(res) == '[{"id": 202}]'
+        assert attempts == 3
+        assert sleep_calls == [0.1, 0.2]
+
+    @pytest.mark.asyncio
+    async def test_interceptor_no_mutable_tool_is_write_and_concurrent_safe(self, monkeypatch):
+        orig_sleep = asyncio.sleep
+
+        async def fake_sleep(_sec: float) -> None:
+            await orig_sleep(0)
+
+        monkeypatch.setattr("src.broker.kite_mcp_client.asyncio.sleep", fake_sleep)
+        interceptor = ToolCallInterceptor(max_retries=3, initial_backoff_sec=0.01, backoff_multiplier=2.0)
+        assert not hasattr(interceptor, "tool_is_write")
+
+        read_attempts = 0
+        write_started = asyncio.Event()
+
+        async def concurrent_call_fn(tool_name: str, _args: dict[str, Any]):
+            nonlocal read_attempts
+            if tool_name == "place_gtt_order":
+                write_started.set()
+                await orig_sleep(0.02)
+                return CallToolResult(
+                    content=[TextContent(type="text", text='{"trigger_id": 555}')],
+                    isError=False,
+                )
+            await write_started.wait()
+            read_attempts += 1
+            if read_attempts == 1:
+                return CallToolResult(
+                    content=[TextContent(type="text", text="HTTP 429 rate limit")],
+                    isError=True,
+                )
+            return CallToolResult(
+                content=[TextContent(type="text", text='[{"id": 1}]')],
+                isError=False,
+            )
+
+        write_res, read_res = await asyncio.gather(
+            interceptor.execute_with_retry(concurrent_call_fn, "place_gtt_order", {}),
+            interceptor.execute_with_retry(concurrent_call_fn, "get_gtts", {}),
+        )
+        assert "555" in extract_tool_result_text(write_res)
+        assert extract_tool_result_text(read_res) == '[{"id": 1}]'
+        assert read_attempts == 2
+        assert not hasattr(interceptor, "tool_is_write")
+
+    @pytest.mark.asyncio
+    async def test_session_dead_replays_read_once_and_never_replays_write(self):
+        read_attempts = 0
+        write_attempts = 0
+
+        def read_handler(_args):
+            nonlocal read_attempts
+            read_attempts += 1
+            if read_attempts == 1:
+                return CallToolResult(
+                    content=[TextContent(type="text", text="MCP session closed unexpectedly")],
+                    isError=True,
+                )
+            return [{"id": 999}]
+
+        def write_handler(_args):
+            nonlocal write_attempts
+            write_attempts += 1
+            return CallToolResult(
+                content=[TextContent(type="text", text="MCP session closed mid-write")],
+                isError=True,
+            )
+
+        fake_session = _FakeClientSession(
+            _build_full_upstream_tools(),
+            responses={"get_gtts": read_handler, "place_gtt_order": write_handler},
+        )
+        client = KiteMCPClient(mcp_client=_FakeMultiServerMCPClient(fake_session))
+
+        async with client:
+            gtts = await client.get_gtts()
+            assert gtts == [{"id": 999}]
+            assert read_attempts == 2
+
+            with pytest.raises(KiteMCPSessionError):
+                await client.place_gtt_order(
+                    tradingsymbol="INFY",
+                    exchange="NSE",
+                    transaction_type="BUY",
+                    trigger_type="single",
+                    trigger_values=[1460.0],
+                    limit_prices=[1467.3],
+                    quantities=[10],
+                )
+            assert write_attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_mcp_session_expired_raises_session_error_consistently_and_auth_preserved(self):
+        """'MCP session expired' (isError=True/False) must raise KiteMCPSessionError, while Kite auth errors raise AuthenticationError."""
+        read_attempts = 0
+        write_attempts = 0
+
+        def read_mcp_expired(_args):
+            nonlocal read_attempts
+            read_attempts += 1
+            if read_attempts == 1:
+                return CallToolResult(
+                    content=[TextContent(type="text", text="MCP session expired")],
+                    isError=True,
+                )
+            return [{"id": 321}]
+
+        def write_mcp_expired(_args):
+            nonlocal write_attempts
+            write_attempts += 1
+            return CallToolResult(
+                content=[TextContent(type="text", text="MCP session expired")],
+                isError=True,
+            )
+
+        def kite_auth_expired(_args):
+            return CallToolResult(
+                content=[TextContent(type="text", text="Kite session expired")],
+                isError=True,
+            )
+
+        fake_session = _FakeClientSession(
+            _build_full_upstream_tools(),
+            responses={
+                "get_gtts": read_mcp_expired,
+                "place_gtt_order": write_mcp_expired,
+                "get_holdings": kite_auth_expired,
+            },
+        )
+        client = KiteMCPClient(mcp_client=_FakeMultiServerMCPClient(fake_session))
+        client.mark_logged_in()
+
+        async with client:
+            # Read tool: MCP session expired (isError=True) -> KiteMCPSessionError -> reconnect + replay once
+            gtts = await client.get_gtts()
+            assert gtts == [{"id": 321}]
+            assert read_attempts == 2
+            assert client._logged_in is True
+
+            # Write tool: MCP session expired (isError=True) -> KiteMCPSessionError, never replayed
+            with pytest.raises(KiteMCPSessionError, match="MCP session expired"):
+                await client.place_gtt_order(
+                    tradingsymbol="INFY",
+                    exchange="NSE",
+                    transaction_type="BUY",
+                    trigger_type="single",
+                    trigger_values=[1460.0],
+                    limit_prices=[1467.3],
+                    quantities=[10],
+                )
+            assert write_attempts == 1
+
+            # Kite OAuth expiry still raises AuthenticationError and clears login
+            with pytest.raises(AuthenticationError, match="Kite session expired"):
+                await client.get_holdings()
+            assert client._logged_in is False
+
+        # Direct interceptor check for isError=False consistency
+        interceptor = ToolCallInterceptor()
+        req = MagicMock()
+        req.name = "get_quotes"
+        req.args = {}
+        with pytest.raises(KiteMCPSessionError, match="MCP session expired"):
+            await interceptor(
+                req,
+                AsyncMock(
+                    return_value=CallToolResult(
+                        content=[TextContent(type="text", text="MCP session expired")],
+                        isError=False,
+                    )
+                ),
+            )
 
     @pytest.mark.asyncio
     async def test_is_logged_in_expires_after_6am_ist_and_reprobes(self):
@@ -627,6 +958,78 @@ class TestSQLiteLedger:
         assert ledger.get_screener_cache("INFY") == {"roe": 30.0}
         assert ledger.get_screener_cache("OLD") is None
         assert ledger.get_screener_cache("BAD") is None
+
+    def test_record_position_defaults_entry_date_to_ist(self, ledger, monkeypatch):
+        from src.storage import ledger as ledger_mod
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base_utc = datetime(2026, 11, 26, 20, 0, 0, tzinfo=UTC)
+                if tz is not None:
+                    return base_utc.astimezone(tz)
+                return base_utc.replace(tzinfo=None)
+
+        monkeypatch.setattr(ledger_mod, "datetime", _FakeDatetime)
+        pos_id = ledger.record_position(
+            tradingsymbol="TCS",
+            entry_price=3500.0,
+            quantity=10,
+            current_stop_loss=3350.0,
+            target_price=3800.0,
+        )
+        assert pos_id > 0
+        positions = ledger.get_open_positions()
+        # 2026-11-26 20:00 UTC == 2026-11-27 01:30 IST
+        assert positions[0]["entry_date"] == "2026-11-27"
+
+    def test_log_gtt_action_rejects_bool_trigger_id(self, ledger):
+        for bad_id in (True, False):
+            with pytest.raises(ValueError, match="not bool"):
+                ledger.log_gtt_action(
+                    trigger_id=bad_id,  # type: ignore[arg-type]
+                    action="PLACE",
+                    stage=1,
+                    tradingsymbol="INFY",
+                    trigger_price=1460.0,
+                    limit_price=1467.3,
+                    quantity=10,
+                    status="DRY_RUN_PLACED",
+                )
+
+    def test_pending_buy_commits_sector_migration_and_backward_compat(self, tmp_path):
+        db_path = tmp_path / "legacy_commits.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE pending_buy_commits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tradingsymbol TEXT NOT NULL,
+                allocated_cash REAL NOT NULL,
+                trigger_id INTEGER,
+                created_at TEXT NOT NULL,
+                expires_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO pending_buy_commits (tradingsymbol, allocated_cash, trigger_id, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("OLDCO", 25000.0, 10, "2026-11-26T10:00:00+00:00", None),
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = SQLiteLedger(db_path=db_path)
+        migrated.commit_pending_buy_cash("TCS", 50000.0, trigger_id=11, sector="IT")
+        migrated.commit_pending_buy_cash("INFY", 30000.0, trigger_id=12)
+
+        rows = {r["tradingsymbol"]: r for r in migrated.get_pending_buy_commits()}
+        assert rows["OLDCO"]["sector"] is None
+        assert rows["TCS"]["sector"] == "IT"
+        assert rows["INFY"]["sector"] is None
 
 
 class TestTradeAuditLogger:

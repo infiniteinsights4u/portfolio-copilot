@@ -99,7 +99,7 @@ class TradeAuditLogger:
 
         events: list[dict[str, Any]] = []
         try:
-            with open(self.log_path, mode="r", encoding="utf-8") as f:
+            with open(self.log_path, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if line:

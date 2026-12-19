@@ -66,12 +66,12 @@ def run_async(coro: Coroutine[Any, Any, T], timeout: float | None = 30.0) -> T:
     # Wait for the result with timeout
     try:
         return future.result(timeout=timeout)
-    except TimeoutError:
+    except TimeoutError as err:
         future.cancel()
         raise TimeoutError(
             f"Operation timed out after {timeout} seconds. "
             "The service may be slow or unavailable."
-        )
+        ) from err
 
 
 async def gather_async(*coros: Coroutine[Any, Any, Any]) -> list[Any]:

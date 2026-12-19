@@ -53,27 +53,25 @@ target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
-# Industry baseline standard for this trading platform (rationale documented per rule):
-# - BLE001/S110: broad except-and-degrade is deliberate at broker, network, scraper,
-#   scheduler, and UI boundaries. A blind catch that logs and degrades is required so a
-#   transient Zerodha/Screener/BSE failure never crashes mid-GTT-lifecycle. Narrowing
-#   these to specific exception types would risk unhandled crashes on live trade paths.
-# - PYI034/PYI036: __aenter__/__aexit__ self/exception-type return annotations — cosmetic,
-#   the context managers behave correctly as written against langgraph/sqlite3 protocols.
+# Enforcement baseline (extends ruff default E4/E7/E9/F):
+#   E  pycodestyle errors   F  pyflakes            W  pydocstyle warnings (whitespace)
+#   I  isort import order   UP pyupgrade           B  flake8-bugbear
+#   SIM flake8-simplify     C4 flake8-comprehensions
+# Keep this list narrow and honest: only families selected below may carry ignore entries.
+# NOTE: `select` is used instead of `extend-select` deliberately — ruff >=0.16 merges
+# extend-select into a broader internal superset, which silently enabled unrelated
+# families (BLE001/YTT/ASYNC/...) in local testing.
+# Broad except-and-degrade at broker/network/scraper/scheduler/UI boundaries remains the
+# deliberate pattern in this codebase (never crash mid-GTT-lifecycle on I/O errors), so
+# expanding beyond E/F/W/I/UP/B/SIM/C4 requires an explicit, documented decision.
+select = ["E4", "E7", "E9", "F", "W", "I", "UP", "B", "SIM", "C4"]
 ignore = [
-    "BLE001",   # deliberate catch-log-degrade at I/O and broker boundaries
-    "S110",     # best-effort cleanup (e.g., best-effort session/commit close)
-    "PYI034",   # context-manager __enter__/__aenter__ return-type style
-    "PYI036",   # __aexit__ exception param typed as object/Optional is accepted
-    "ISC004",   # implicit string concat in tuples used for grouped rule phrases
     "SIM102",   # nested ifs kept for readability in guard-clause chains
+    "SIM105",   # try/except/pass kept over contextlib.suppress for logger sidecars
     "SIM108",   # suggest ternary only where already rejected
-    "TRY004",   # _normalize_stage raises ValueError intentionally (semantic)
-    "UP047",    # PEP 695 generics deferred for py312 runtime compatibility
-    "RUF034",   # intentionally documents both stage branches in test builder
     "SIM117",   # nested `with` blocks retained for scope clarity in tests/UI
-    "PLW0602",  # global settings cache intentionally mutated (see _SETTINGS_INSTANCE)
-    "PLR2004",  # magic numbers are exchange/price constants, kept inline w/ names
+    "UP047",    # PEP 695 generics deferred for py312 runtime compatibility
+    "E402",     # module-level imports after st.set_page_config in streamlit entrypoints
     "E501",     # line length enforced by black/ruff format instead
 ]
 

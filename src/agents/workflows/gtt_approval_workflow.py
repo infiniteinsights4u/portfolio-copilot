@@ -18,7 +18,8 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 from langgraph.types import interrupt
 
-from src.broker.gtt_executor import GTTExecutionResult, GTTExecutor, GTTOrderPayload
+from src.audit.trade_logger import TradeAuditLogger
+from src.broker.gtt_executor import GTTExecutionError, GTTExecutionResult, GTTExecutor, GTTOrderPayload
 from src.config.settings import Settings, load_settings
 from src.risk.risk_guard import (
     GTTStage,
@@ -28,7 +29,7 @@ from src.risk.risk_guard import (
     RiskValidationResult,
     SizingResult,
 )
-from src.technicals.dip_scanner import TechnicalDipScanner
+from src.storage.ledger import SQLiteLedger
 
 logger = structlog.get_logger(__name__)
 
@@ -83,11 +84,13 @@ async def research_node(
     """Analyze dip candidates, scan indicators, and populate price targets if needed."""
     symbol = state.get("symbol", "").upper().strip()
     df: pd.DataFrame | None = state.get("historical_bars")
+    configurable = config.get("configurable", {})
 
     updates: dict[str, Any] = {"steps_completed": ["research_node"]}
 
     if df is not None and isinstance(df, pd.DataFrame) and not df.empty:
-        scanner = TechnicalDipScanner()
+        research_settings: Settings = configurable.get("settings") or load_settings()
+        scanner = research_settings.build_dip_scanner()
         scan_res = scanner.evaluate(df, symbol=symbol)
         if not state.get("cmp"):
             updates["cmp"] = scan_res.current_close
@@ -249,11 +252,29 @@ async def execute_gtt_node(
     configurable = config.get("configurable", {})
     kite_client = configurable.get("kite_client")
     settings: Settings = configurable.get("settings") or load_settings()
+    thread_id = str(configurable.get("thread_id") or "adhoc")
 
+    # Use the DB from settings (not the hardcoded default) so audit rows and
+    # idempotency keys land in the same database the UI/checkpointer uses.
+    ledger = SQLiteLedger(settings.db_path)
+    trade_logger = TradeAuditLogger(settings.audit_log_path)
     executor = GTTExecutor(
         kite_client=kite_client,
+        ledger=ledger,
+        trade_logger=trade_logger,
         settings=settings,
     )
+
+    if kite_client is None and not settings.dry_run and action != "reject":
+        # Fail fast with an actionable error: without the client, GTTExecutor
+        # cannot place live orders (REJECT needs no broker call).
+        logger.error("gtt_execute_missing_kite_client", symbol=symbol, stage=stage)
+        raise GTTExecutionError(
+            " kite_client was not provided in the workflow 'configurable'. "
+            "Live GTT execution requires an authenticated KiteMCPClient; "
+            "resume the approval with configurable={'kite_client': client, ...} "
+            "or enable dry_run in settings."
+        )
 
     # 1. REJECT Branch
     if action == "reject":
@@ -370,12 +391,55 @@ async def execute_gtt_node(
             thesis=state.get("thesis"),
         )
 
+    # Idempotency gate: prevents Streamlit double-click / checkpoint-replay
+    # from placing duplicate GTTs for the same thread+stage+symbol. The key is
+    # namespaced by execution mode ("dry"/"live") so a DRY_RUN record never
+    # suppresses a later live placement if a thread_id is reused after the
+    # dry_run flag is flipped.
+    mode = "dry" if settings.dry_run else "live"
+    idempotency_key = f"{thread_id}:{stage}:{symbol}:{mode}"
+    if ledger.has_executed_idempotency_key(idempotency_key):
+        existing = ledger.get_idempotency_record(idempotency_key) or {}
+        logger.warning(
+            "gtt_execution_skipped_idempotent",
+            idempotency_key=idempotency_key,
+            symbol=symbol,
+            stage=stage,
+        )
+        res = GTTExecutionResult(
+            success=True,
+            action="PLACE",
+            stage=stage,
+            tradingsymbol=symbol,
+            trigger_id=existing.get("trigger_id"),
+            dry_run=bool(settings.dry_run),
+            status=str(existing.get("status", "EXECUTED")),
+            message=f"GTT execution for {symbol} already completed (idempotent skip).",
+            details={"idempotency_key": idempotency_key},
+        )
+        return {
+            "execution_result": res,
+            "status": "APPROVED_AND_EXECUTED",
+            "error": None,
+            "steps_completed": ["execute_gtt_node"],
+        }
+
     # Place or Place-Verify-Delete
     old_id = state.get("old_trigger_id")
     if old_id:
         res = await executor.modify_gtt_place_verify_delete(old_id, order_payload)
     else:
         res = await executor.place_gtt(order_payload)
+
+    # Record idempotency key after successful execution (dry-run included).
+    if res.success:
+        ledger.record_idempotency_key(
+            idempotency_key,
+            symbol,
+            stage,
+            trigger_id=res.trigger_id,
+            status=res.status,
+        )
 
     return {
         "execution_result": res,

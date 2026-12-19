@@ -20,7 +20,7 @@ from typing import Any
 import structlog
 
 from src.audit.trade_logger import TradeAuditLogger
-from src.broker.kite_mcp_client import KiteMCPClient
+from src.broker.kite_mcp_client import KiteBrokerError, KiteMCPClient
 from src.config.settings import Settings, load_settings
 from src.storage.ledger import SQLiteLedger
 
@@ -280,6 +280,15 @@ class GTTExecutor:
                             if g_id is not None and int(g_id) == int(trigger_id):
                                 logger.info("gtt_verification_succeeded", trigger_id=trigger_id, attempt=attempt)
                                 return True
+            except KiteBrokerError as e:
+                # Broker reported a deterministic error — treat as UNVERIFIED
+                # (fail-closed): never delete the old GTT on this basis.
+                logger.error(
+                    "gtt_verification_broker_error",
+                    trigger_id=trigger_id,
+                    error=str(e),
+                    attempt=attempt,
+                )
             except Exception as e:
                 logger.warning("gtt_verification_probe_error", trigger_id=trigger_id, error=str(e), attempt=attempt)
 

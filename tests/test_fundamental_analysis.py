@@ -1,5 +1,7 @@
 """Tests for fundamental analysis agent."""
 
+import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,7 +11,9 @@ from src.agents.workflows.fundamental_analysis import (
     FundamentalScore,
     analyze_fundamentals,
     close_screener_adapter,
+    evaluate_gate1_fundamentals,
     fetch_fundamentals_node,
+    format_fundamentals_for_llm,
     get_screener_adapter,
 )
 from src.config.settings import get_settings
@@ -196,6 +200,119 @@ class TestAnalyzeFundamentals:
         assert -1 <= score.total_score <= 4  # Should be around HOLD to BUY
         assert score.recommendation in ("HOLD", "BUY")
 
+    def test_missing_debt_to_equity_does_not_award_low_debt_bonus(self):
+        """Missing D/E (None) must score 0 and omit Debt/Equity line, whereas explicit 0.0 earns +2."""
+        missing_de = FundamentalData(symbol="NODATA", pe_ratio=20.0, roe=20.0, roce=20.0)
+        assert missing_de.debt_to_equity is None
+        score_missing = analyze_fundamentals(missing_de)
+        assert score_missing.financial_health_score == 0
+        assert not any("Low debt" in note for note in score_missing.financial_health_notes)
+        formatted = format_fundamentals_for_llm(missing_de, score_missing)
+        assert "Debt/Equity:" not in formatted
+
+        zero_de = FundamentalData(
+            symbol="ZEROD", pe_ratio=20.0, roe=20.0, roce=20.0, debt_to_equity=0.0
+        )
+        score_zero = analyze_fundamentals(zero_de)
+        assert score_zero.financial_health_score == 2
+        assert any("Low debt" in note for note in score_zero.financial_health_notes)
+
+
+class TestGate1FundamentalFilter:
+    """Test deterministic Gate 1 quality & valuation screening helper."""
+
+    @staticmethod
+    def _quality_stock(**overrides) -> FundamentalData:
+        defaults = {
+            "symbol": "INFY",
+            "market_cap": 650000.0,
+            "pe_ratio": 22.0,
+            "pe_5yr_median": 26.0,
+            "sector_peer_pe": 28.0,
+            "roce": 32.0,
+            "roe": 28.0,
+            "debt_to_equity": 0.12,
+            "revenue_growth_3yr": 11.0,
+            "profit_growth_3yr": 10.5,
+            "sector": "IT",
+            "industry": "Computers - Software",
+        }
+        defaults.update(overrides)
+        return FundamentalData(**defaults)
+
+    def test_gate1_passes_quality_non_financial_stock(self):
+        res = evaluate_gate1_fundamentals(self._quality_stock())
+        assert res.passed is True
+        assert res.is_financial_sector is False
+        assert all(res.checks.values())
+
+    def test_gate1_rejects_below_threshold_or_missing_de(self):
+        assert evaluate_gate1_fundamentals(self._quality_stock(market_cap=4999.0)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(roce=14.9)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(roe=14.9)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(debt_to_equity=0.51)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(debt_to_equity=None)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(revenue_growth_3yr=0.0)).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(profit_growth_3yr=-2.0)).passed is False
+        assert evaluate_gate1_fundamentals(
+            self._quality_stock(pe_ratio=35.0, pe_5yr_median=25.0, sector_peer_pe=28.0)
+        ).passed is False
+        assert evaluate_gate1_fundamentals(self._quality_stock(error="timeout")).passed is False
+
+    def test_gate1_exempts_financial_and_nbfc_debt_to_equity(self):
+        bank = self._quality_stock(
+            symbol="HDFCBANK",
+            sector="Financial Services",
+            industry="Private Sector Bank",
+            debt_to_equity=6.5,
+        )
+        res = evaluate_gate1_fundamentals(bank)
+        assert res.is_financial_sector is True
+        assert res.checks["debt_to_equity"] is True
+        assert res.passed is True
+
+    def test_gate1_pe_benchmark_optional_vs_required(self):
+        no_bench = self._quality_stock(pe_5yr_median=None, sector_peer_pe=None)
+        assert evaluate_gate1_fundamentals(no_bench, require_pe_benchmark=False).passed is True
+        res_req = evaluate_gate1_fundamentals(no_bench, require_pe_benchmark=True)
+        assert res_req.passed is False
+        assert res_req.checks["valuation_pe"] is False
+
+    def test_gate1_rejects_non_finite_metrics(self):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            res_pe = evaluate_gate1_fundamentals(
+                self._quality_stock(pe_ratio=bad_val, pe_5yr_median=None, sector_peer_pe=None),
+                require_pe_benchmark=False,
+            )
+            assert res_pe.passed is False
+            assert res_pe.checks["valuation_pe"] is False
+
+            assert (
+                evaluate_gate1_fundamentals(self._quality_stock(market_cap=bad_val)).passed is False
+            )
+            assert evaluate_gate1_fundamentals(self._quality_stock(roce=bad_val)).passed is False
+            assert evaluate_gate1_fundamentals(self._quality_stock(roe=bad_val)).passed is False
+            assert (
+                evaluate_gate1_fundamentals(self._quality_stock(revenue_growth_3yr=bad_val)).passed
+                is False
+            )
+            assert (
+                evaluate_gate1_fundamentals(self._quality_stock(profit_growth_3yr=bad_val)).passed
+                is False
+            )
+            assert (
+                evaluate_gate1_fundamentals(self._quality_stock(debt_to_equity=bad_val)).passed
+                is False
+            )
+
+        # Non-finite benchmark must not satisfy relative PE check
+        res_inf_bench = evaluate_gate1_fundamentals(
+            self._quality_stock(pe_ratio=22.0, pe_5yr_median=float("inf"), sector_peer_pe=None),
+            require_pe_benchmark=True,
+        )
+        assert res_inf_bench.passed is False
+        assert res_inf_bench.checks["valuation_pe"] is False
+
 
 class TestExtractSymbol:
     """Test symbol extraction from queries."""
@@ -260,6 +377,90 @@ class TestFundamentalAnalysisWorkflow:
         finally:
             await close_screener_adapter()
             get_settings(force_reload=True)
+
+    @pytest.mark.asyncio
+    async def test_get_screener_adapter_rejects_custom_db_path(self, tmp_path):
+        """A1: the singleton accessor must refuse custom db_path overrides."""
+        custom_db = tmp_path / "other_fundamentals.db"
+        with pytest.raises(ValueError, match=r"only serves the default settings\.db_path"):
+            get_screener_adapter(db_path=custom_db)
+
+    @pytest.mark.asyncio
+    async def test_fetch_fundamentals_node_concurrent_default_path_keeps_singleton_open(self):
+        """A1: concurrent default-path fetches must share the singleton and never close it."""
+        import src.agents.workflows.fundamental_analysis as fa
+
+        class _RecordingAdapter:
+            def __init__(self) -> None:
+                self.close_calls = 0
+                self.fetch_calls = 0
+
+            async def get_fundamentals(self, symbol: str) -> FundamentalData:
+                self.fetch_calls += 1
+                await asyncio.sleep(0)  # force interleaving of the concurrent calls
+                return FundamentalData(symbol=symbol, pe_ratio=21.0, roe=20.0, roce=23.0)
+
+            async def close(self) -> None:
+                self.close_calls += 1
+
+        fake = _RecordingAdapter()
+        prev_adapter, prev_db = fa._screener_adapter, fa._screener_adapter_db_path
+        fa._screener_adapter = fake
+        fake_path = get_settings().db_path
+        fa._screener_adapter_db_path = Path(fake_path)
+        try:
+            state = {"query": "Analyze INFY", "symbol": "INFY", "error": None, "steps_completed": []}
+            out1, out2 = await asyncio.gather(
+                fetch_fundamentals_node(dict(state), config=None),
+                fetch_fundamentals_node(dict(state), config=None),
+            )
+        finally:
+            fa._screener_adapter, fa._screener_adapter_db_path = prev_adapter, prev_db
+
+        assert out1["fundamentals"].pe_ratio == 21.0
+        assert out2["fundamentals"].pe_ratio == 21.0
+        assert fake.fetch_calls == 2
+        assert fake.close_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_fetch_fundamentals_node_custom_db_path_uses_owned_adapter(self, tmp_path):
+        """A1: a custom db_path must construct an owned adapter closed after use."""
+        import src.agents.workflows.fundamental_analysis as fa
+
+        created: list[dict] = []
+
+        class _SpyAdapter:
+            def __init__(self, ledger) -> None:
+                self.closed = False
+                created.append(ledger.__dict__ if hasattr(ledger, "__dict__") else {"ledger": ledger})
+
+            async def get_fundamentals(self, symbol: str) -> FundamentalData:
+                return FundamentalData(symbol=symbol, pe_ratio=19.0, roe=18.0)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        owned: list[_SpyAdapter] = []
+
+        def _factory(ledger):
+            adapter = _SpyAdapter(ledger)
+            owned.append(adapter)
+            return adapter
+
+        custom_db = tmp_path / "owned_custom.db"
+        prev_screener_cls = fa.ScreenerAdapter
+        fa.ScreenerAdapter = _factory  # type: ignore[assignment]
+        try:
+            state = {"query": "Analyze INFY", "symbol": "INFY", "error": None, "steps_completed": []}
+            out = await fetch_fundamentals_node(
+                dict(state), config={"configurable": {"db_path": str(custom_db)}}
+            )
+        finally:
+            fa.ScreenerAdapter = prev_screener_cls  # type: ignore[assignment]
+
+        assert out["fundamentals"].pe_ratio == 19.0
+        assert len(owned) == 1
+        assert owned[0].closed is True
 
     @pytest.mark.asyncio
     async def test_fetch_fundamentals_node_injectable_provider_and_rate_limit(self):

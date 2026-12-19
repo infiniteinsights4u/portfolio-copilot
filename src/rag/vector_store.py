@@ -107,7 +107,9 @@ class VectorStore:
 
         if texts_to_embed:
             embeddings = embed_texts(texts_to_embed)
-            for idx, embedding in zip(indices_to_embed, embeddings):
+            # strict=True: a length mismatch means the embedder dropped or
+            # duplicated rows, which would silently misassign embeddings.
+            for idx, embedding in zip(indices_to_embed, embeddings, strict=True):
                 docs[idx].embedding = embedding
 
         self._collection.upsert(

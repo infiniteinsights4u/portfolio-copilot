@@ -93,15 +93,6 @@ _AUTH_ERROR_PHRASES: tuple[str, ...] = (
     "authentication failed",
 )
 
-_TRANSIENT_ERROR_PHRASES: tuple[str, ...] = (
-    "429",
-    "rate limit",
-    "too many requests",
-    "522",
-    "cloudflare",
-    "gateway timeout",
-)
-
 _TRANSIENT_HTTP_CODES: set[int] = {429, 502, 503, 504, 522}
 
 
@@ -111,6 +102,65 @@ class ProhibitedToolError(PermissionError):
 
 class AuthenticationError(Exception):
     """Raised when Kite OAuth session has expired or user is not logged in."""
+
+
+class KiteBrokerError(Exception):
+    """Raised when the Kite MCP server reports a deterministic tool error (isError=True).
+
+    Previously these errors were silently flattened into empty lists/dicts by
+    ``parse_json_result`` defaults, making broker downtime indistinguishable
+    from an empty portfolio. Callers MUST distinguish this error from an
+    empty result: never treat a raised KiteBrokerError as "0 holdings".
+    """
+
+    def __init__(self, tool_name: str, message: str) -> None:
+        self.tool_name = tool_name
+        self.message = message
+        super().__init__(f"Kite MCP tool '{tool_name}' returned an error: {message}")
+
+
+class KiteMCPSessionError(Exception):
+    """Raised when the persistent Streamable HTTP session died mid-call.
+
+    The owning client is marked disconnected and the session is torn down; read
+    tools are reconnected and replayed once by ``KiteMCPClient.call_tool``, while
+    write tools are NEVER replayed (duplicate-GTT risk).
+    """
+
+
+# Regex-based transient detection. Never match bare 3-digit numbers: deterministic
+# broker errors carry prices ("522.00", "Rs. 1522.50"), quantities ("42900 lots"),
+# and IDs ("Order 42910") that would false-positive and burn the retry budget.
+# A status code only counts as transient when an explicit HTTP/status/error/returned
+# context word precedes it, and it must not be a prefix of a longer numeric value.
+# Human phrases ("rate limit", "cloudflare", "gateway timeout") and exception
+# response.status_code are covered separately by _TRANSIENT_ERROR_PHRASES /
+# _TRANSIENT_HTTP_CODES in _is_transient_error.
+_TRANSIENT_CODE_RE = re.compile(
+    r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|error(?:\s*code)?|code|returned)"
+    r"\s*[:=]?\s*(?:429|502|503|504|522)(?![\d.])\b",
+    re.IGNORECASE,
+)
+_TRANSIENT_ERROR_PHRASES: tuple[str, ...] = (
+    "rate limit",
+    "too many requests",
+    "cloudflare",
+    "gateway timeout",
+)
+
+# Indicators that the persistent Streamable HTTP session died mid-call.
+# Scope "session closed/expired" to MCP/transport/HTTP context so broker
+# market-session errors (e.g. "Market post-market session closed") surface
+# as KiteBrokerError rather than triggering a reconnect.
+_SESSION_DEAD_RE = re.compile(
+    r"(?:mcp|http|transport|stream|client|server)\s+session\s+(?:expired|closed|not found|terminated)|"
+    r"transport (?:error|closed)|"
+    r"connection (?:closed|refused|reset)|"
+    r"end of stream|closed resource|"
+    r"httpx\.|connect(?:ion)?error|all connection attempts failed|"
+    r"server disconnected|stream (?:error|disconnected)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -184,11 +234,15 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
         initial_backoff_sec: float = 0.5,
         backoff_multiplier: float = 2.0,
         on_auth_error: Callable[[], None] | None = None,
+        on_session_dead: Callable[[str], None] | None = None,
     ) -> None:
         self.max_retries = max(1, int(max_retries))
-        self.initial_backoff_sec = float(initial_backoff_sec)
-        self.backoff_multiplier = float(backoff_multiplier)
+        self.initial_backoff_sec = initial_backoff_sec
+        self.backoff_multiplier = backoff_multiplier
         self.on_auth_error = on_auth_error
+        # Called with the tool name when a persistent-session death is detected,
+        # so the owning client can mark itself disconnected for safe reconnect.
+        self.on_session_dead = on_session_dead
 
     @staticmethod
     def _is_auth_error(text: str) -> bool:
@@ -201,12 +255,30 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
         if status_code in _TRANSIENT_HTTP_CODES:
             return True
         lower = text.lower()
-        return any(phrase in lower for phrase in _TRANSIENT_ERROR_PHRASES)
+        if any(phrase in lower for phrase in _TRANSIENT_ERROR_PHRASES):
+            return True
+        return _TRANSIENT_CODE_RE.search(text) is not None
+
+    @staticmethod
+    def _is_session_dead_error(text: str, exc: BaseException | None = None) -> bool:
+        if exc is not None and not isinstance(exc, (ProhibitedToolError, AuthenticationError)):
+            module = exc.__class__.__module__.lower()
+            root_module = module.split(".")[0] if module else ""
+            if root_module in ("mcp", "httpx", "httpcore", "anyio"):
+                return True
+        return _SESSION_DEAD_RE.search(text) is not None
 
     def _notify_auth_error(self) -> None:
         if self.on_auth_error is not None:
             try:
                 self.on_auth_error()
+            except Exception:
+                pass
+
+    def _notify_session_dead(self, tool_name: str) -> None:
+        if self.on_session_dead is not None:
+            try:
+                self.on_session_dead(tool_name)
             except Exception:
                 pass
 
@@ -224,6 +296,17 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
             logger.error("unauthorized_tool_blocked", tool=tool_name)
             raise ProhibitedToolError(msg)
 
+    def _raise_for_session_dead(self, tool_name: str, exc: BaseException) -> None:
+        """Signal persistent-session death to the owning client and raise a clean error.
+
+        Write tools must NEVER be replayed after a possible transport failure (the
+        broker may have accepted the request before the session dropped, and a
+        replay would create a duplicate GTT). The owning client is notified so it
+        can mark itself disconnected; the next call reconnects fresh.
+        """
+        self._notify_session_dead(tool_name)
+        raise KiteMCPSessionError(f"MCP session appears dead while calling '{tool_name}': {exc}") from exc
+
     async def __call__(
         self,
         request: MCPToolCallRequest,
@@ -231,6 +314,7 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
     ) -> MCPToolCallResult:
         """Intercept LangChain MCP tool execution with allowlist, retry, and auth checks."""
         self._validate_tool_name(request.name)
+        is_write = request.name in GTT_WRITE_TOOLS
         backoff = self.initial_backoff_sec
 
         for attempt in range(1, self.max_retries + 1):
@@ -241,15 +325,25 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
             except AuthenticationError:
                 self._notify_auth_error()
                 raise
+            except KiteMCPSessionError:
+                raise
             except Exception as e:
                 err_text = str(e)
+                if _SESSION_DEAD_RE.search(err_text) is not None:
+                    self._raise_for_session_dead(request.name, e)
+
                 if self._is_auth_error(err_text):
                     self._notify_auth_error()
                     raise AuthenticationError(
                         f"Kite session expired or not authenticated: {e}"
                     ) from e
 
-                if self._is_transient_error(err_text, e) and attempt < self.max_retries:
+                if self._is_session_dead_error(err_text, e):
+                    self._raise_for_session_dead(request.name, e)
+
+                if attempt < self.max_retries and self._retryable_exception(
+                    err_text, e, is_write=is_write
+                ):
                     logger.warning(
                         "mcp_transient_error_retry",
                         tool=request.name,
@@ -262,36 +356,93 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                     continue
                 raise
 
-            text = extract_tool_result_text(result)
-            is_err = bool(getattr(result, "isError", False))
-
-            if self._is_auth_error(text) and (
-                is_err or "please log in first" in text.lower() or "not logged in" in text.lower()
-            ):
-                self._notify_auth_error()
-                raise AuthenticationError(
-                    f"Kite session expired or not authenticated: {text}"
-                )
-
-            if is_err and self._is_transient_error(text):
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "mcp_transient_is_error_retry",
-                        tool=request.name,
-                        attempt=attempt,
-                        backoff=backoff,
-                        error=text,
-                    )
-                    await asyncio.sleep(backoff)
-                    backoff *= self.backoff_multiplier
-                    continue
-                raise RuntimeError(
-                    f"MCP transient error on '{request.name}' after {self.max_retries} attempts: {text}"
-                )
-
-            return result
+            should_retry = self._process_result(
+                request.name, result, attempt, backoff, is_write=is_write
+            )
+            if not should_retry:
+                return result
+            await asyncio.sleep(backoff)
+            backoff *= self.backoff_multiplier
 
         raise RuntimeError(f"MCP tool '{request.name}' failed after {self.max_retries} attempts")
+
+    def _retryable_exception(
+        self, err_text: str, exc: BaseException, is_write: bool = False
+    ) -> bool:
+        """Decide whether an exception path may be retried at all.
+
+        GTT write tools are never retried on ambiguous transport failures: if the
+        session died after Zerodha accepted the mutation, a replay would create a
+        duplicate GTT. Only an explicit HTTP 4xx/5xx status (request definitely
+        rejected) may be retried, for either tool class.
+        """
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code is not None:
+            return self._is_transient_error(err_text, exc)
+        if is_write:
+            return False
+        return self._is_transient_error(err_text, exc)
+
+    def _process_result(
+        self,
+        tool_name: str,
+        result: MCPToolCallResult,
+        attempt: int,
+        backoff: float,
+        is_write: bool = False,
+    ) -> bool:
+        """Inspect a tool result for auth/transient/deterministic errors.
+
+        Returns True iff the result is a retryable transient ``isError`` on a
+        read-only tool with remaining attempts (caller must sleep ``backoff``
+        and retry). Returns False when the result is acceptable. Raises
+        ``AuthenticationError``, ``KiteMCPSessionError``, ``RuntimeError``
+        (transient exhausted or write tool), or ``KiteBrokerError``.
+        """
+        text = extract_tool_result_text(result)
+        is_err = bool(getattr(result, "isError", False))
+
+        if self._is_session_dead_error(text):
+            self._raise_for_session_dead(tool_name, RuntimeError(text))
+
+        if self._is_auth_error(text) and (
+            is_err or "please log in first" in text.lower() or "not logged in" in text.lower()
+        ):
+            self._notify_auth_error()
+            raise AuthenticationError(
+                f"Kite session expired or not authenticated: {text}"
+            )
+
+        if is_err and self._is_transient_error(text):
+            # Read tools: retry transient results. Write tools: never replay an
+            # isError result — even though isError implies rejection, keeping the
+            # rule uniform avoids any duplicate-GTT edge case on ambiguous retries.
+            can_retry = attempt < self.max_retries and not is_write
+            if can_retry:
+                logger.warning(
+                    "mcp_transient_is_error_retry",
+                    tool=tool_name,
+                    attempt=attempt,
+                    backoff=backoff,
+                    error=text,
+                )
+                return True
+            raise RuntimeError(
+                f"MCP transient error on '{tool_name}' after {self.max_retries} attempts: {text}"
+            )
+
+        if is_err:
+            # Deterministic broker error (InputException, HTTP 500, upstream Kite
+            # failure). Raise instead of silently collapsing to [] / {}.
+            logger.error("mcp_tool_error_result", tool=tool_name, error=text)
+            raise KiteBrokerError(tool_name, text)
+
+        return False
+
+    @staticmethod
+    def _is_transient_http_error(text: str) -> bool:
+        """True only for isError results that cite an explicit HTTP status."""
+        return _TRANSIENT_CODE_RE.search(text) is not None
 
     async def execute_with_retry(
         self,
@@ -300,6 +451,8 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
         args: dict[str, Any],
     ) -> Any:
         """Backward-compatible helper executing a callable with retry and auth detection."""
+        self._validate_tool_name(tool_name)
+        is_write = tool_name in GTT_WRITE_TOOLS
         backoff = self.initial_backoff_sec
 
         for attempt in range(1, self.max_retries + 1):
@@ -310,15 +463,25 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
             except AuthenticationError:
                 self._notify_auth_error()
                 raise
+            except KiteMCPSessionError:
+                raise
             except Exception as e:
                 err_text = str(e)
+                if _SESSION_DEAD_RE.search(err_text) is not None:
+                    self._raise_for_session_dead(tool_name, e)
+
                 if self._is_auth_error(err_text):
                     self._notify_auth_error()
                     raise AuthenticationError(
                         f"Kite session expired or not authenticated: {e}"
                     ) from e
 
-                if self._is_transient_error(err_text, e) and attempt < self.max_retries:
+                if self._is_session_dead_error(err_text, e):
+                    self._raise_for_session_dead(tool_name, e)
+
+                if attempt < self.max_retries and self._retryable_exception(
+                    err_text, e, is_write=is_write
+                ):
                     logger.warning(
                         "mcp_transient_error_retry",
                         tool=tool_name,
@@ -331,33 +494,13 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                     continue
                 raise
 
-            text = extract_tool_result_text(result)
-            is_err = bool(getattr(result, "isError", False))
-            if self._is_auth_error(text) and (
-                is_err or "please log in first" in text.lower() or "not logged in" in text.lower()
-            ):
-                self._notify_auth_error()
-                raise AuthenticationError(
-                    f"Kite session expired or not authenticated: {text}"
-                )
-
-            if is_err and self._is_transient_error(text):
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "mcp_transient_is_error_retry",
-                        tool=tool_name,
-                        attempt=attempt,
-                        backoff=backoff,
-                        error=text,
-                    )
-                    await asyncio.sleep(backoff)
-                    backoff *= self.backoff_multiplier
-                    continue
-                raise RuntimeError(
-                    f"MCP transient error on '{tool_name}' after {self.max_retries} attempts: {text}"
-                )
-
-            return result
+            should_retry = self._process_result(
+                tool_name, result, attempt, backoff, is_write=is_write
+            )
+            if not should_retry:
+                return result
+            await asyncio.sleep(backoff)
+            backoff *= self.backoff_multiplier
 
         raise RuntimeError(f"MCP tool '{tool_name}' failed after {self.max_retries} attempts")
 
@@ -376,8 +519,13 @@ class KiteMCPClient:
             self.interceptor = interceptor
             if getattr(self.interceptor, "on_auth_error", None) is None:
                 self.interceptor.on_auth_error = self._reset_login_state
+            if getattr(self.interceptor, "on_session_dead", None) is None:
+                self.interceptor.on_session_dead = self._handle_session_dead
         else:
-            self.interceptor = ToolCallInterceptor(on_auth_error=self._reset_login_state)
+            self.interceptor = ToolCallInterceptor(
+                on_auth_error=self._reset_login_state,
+                on_session_dead=self._handle_session_dead,
+            )
 
         self._injected_mcp_client = mcp_client
         self._mcp_client: Any = None
@@ -521,24 +669,84 @@ class KiteMCPClient:
         """Return filtered LangChain StructuredTools with normalized metadata."""
         return [self._tools_by_name[name] for name in sorted(self._tools_by_name)]
 
-    async def call_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> str:
-        """Enforce allowlist and execute tool call through the persistent MCP session."""
-        self.validate_tool_allowed(tool_name)
-        await self.connect()
+    def _handle_session_dead(self, tool_name: str) -> None:
+        """Mark the persistent session dead so the next connect() rebuilds it.
 
+        Synchronous by design (invoked from the interceptor). Full teardown of
+        the stale session context happens in call_tool/disconnect; here we only
+        flip the connected flag and let reconnect logic take over. GTT write
+        calls are never replayed after this fires — duplicate-GTT safety.
+        """
+        logger.warning("kite_mcp_session_dead", tool=tool_name)
+        self._connected = False
+        self._tools_by_name = {}
+
+    async def _invoke_tool_once(self, tool_name: str, args: dict[str, Any]) -> str:
+        """Invoke the currently registered tool once and normalize the result text.
+
+        Raises:
+            KiteMCPSessionError: if the session died mid-call (embedded in an
+                isError result that slipped past the interceptor).
+        """
         tool = self._tools_by_name.get(tool_name)
         if tool is None:
             raise RuntimeError(
                 f"Authorized tool '{tool_name}' is not available on connected MCP server."
             )
+        raw_result = await tool.ainvoke(args)
+        if getattr(raw_result, "isError", False) and ToolCallInterceptor._is_session_dead_error(
+            extract_tool_result_text(raw_result)
+        ):
+            raise KiteMCPSessionError(
+                f"MCP session appears dead during '{tool_name}': "
+                f"{extract_tool_result_text(raw_result)}"
+            )
+        return extract_tool_result_text(raw_result)
+
+    async def call_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> str:
+        """Enforce allowlist and execute tool call through the persistent MCP session."""
+        self.validate_tool_allowed(tool_name)
+        await self.connect()
+        call_args = args or {}
 
         try:
-            raw_result = await tool.ainvoke(args or {})
+            return await self._invoke_tool_once(tool_name, call_args)
         except AuthenticationError:
             self._reset_login_state()
             raise
+        except KiteMCPSessionError:
+            if tool_name in GTT_WRITE_TOOLS:
+                # Write tool: NEVER replay — the broker may have accepted the
+                # mutation before the session dropped. Surface the error so the
+                # caller verifies state (get_gtts) before any retry decision.
+                await self._teardown_session()
+                raise
+            # Read-only tool: tear down the stale session, reconnect once, replay.
+            await self._teardown_session()
+            await self.connect()
+            try:
+                return await self._invoke_tool_once(tool_name, call_args)
+            except KiteMCPSessionError as e:
+                raise RuntimeError(
+                    f"MCP session failed again while reading '{tool_name}' after reconnect."
+                ) from e
+            except AuthenticationError:
+                self._reset_login_state()
+                raise
 
-        return extract_tool_result_text(raw_result)
+    async def _teardown_session(self) -> None:
+        """Best-effort close of the current session; safe to call when not connected."""
+        async with self._lock:
+            if self._session_cm is not None:
+                try:
+                    await self._session_cm.__aexit__(None, None, None)
+                except Exception:
+                    pass
+            self._session_cm = None
+            self._session = None
+            self._mcp_client = None
+            self._tools_by_name = {}
+            self._connected = False
 
     # --- High-level typed helper methods ---
 

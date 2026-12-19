@@ -16,10 +16,13 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def _parse_utc_datetime(value: str | datetime) -> datetime:
@@ -119,7 +122,7 @@ class SQLiteLedger:
                     updated_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_positions_symbol 
+                CREATE INDEX IF NOT EXISTS idx_positions_symbol
                 ON positions_ledger (tradingsymbol);
 
                 CREATE TABLE IF NOT EXISTS gtt_audit_log (
@@ -137,7 +140,7 @@ class SQLiteLedger:
                     timestamp TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_gtt_trigger_id 
+                CREATE INDEX IF NOT EXISTS idx_gtt_trigger_id
                 ON gtt_audit_log (trigger_id);
 
                 CREATE TABLE IF NOT EXISTS pending_buy_commits (
@@ -145,6 +148,7 @@ class SQLiteLedger:
                     tradingsymbol TEXT NOT NULL,
                     allocated_cash REAL NOT NULL,
                     trigger_id INTEGER,
+                    sector TEXT,
                     created_at TEXT NOT NULL,
                     expires_at TEXT
                 );
@@ -176,6 +180,12 @@ class SQLiteLedger:
                 ON gtt_proposals (tradingsymbol, stage, created_at);
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(pending_buy_commits)").fetchall()
+            }
+            if "sector" not in cols:
+                conn.execute("ALTER TABLE pending_buy_commits ADD COLUMN sector TEXT")
         logger.info("sqlite_ledger_initialized", db_path=str(self.db_path))
 
     # --- positions_ledger methods ---
@@ -194,7 +204,7 @@ class SQLiteLedger:
     ) -> int:
         """Record or create a position in the ledger."""
         now = datetime.now(UTC).isoformat()
-        edate = entry_date or datetime.now().strftime("%Y-%m-%d")
+        edate = entry_date or datetime.now(IST).strftime("%Y-%m-%d")
 
         with self._get_connection() as conn:
             cursor = conn.execute(
@@ -226,8 +236,8 @@ class SQLiteLedger:
         with self._get_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM positions_ledger 
-                WHERE stage != 'CLOSED' 
+                SELECT * FROM positions_ledger
+                WHERE stage != 'CLOSED'
                 ORDER BY created_at DESC
                 """
             ).fetchall()
@@ -239,8 +249,8 @@ class SQLiteLedger:
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
-                UPDATE positions_ledger 
-                SET current_stop_loss = ?, updated_at = ? 
+                UPDATE positions_ledger
+                SET current_stop_loss = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (float(new_stop_loss), now, position_id),
@@ -273,6 +283,10 @@ class SQLiteLedger:
         response_payload: dict[str, Any] | None = None,
     ) -> int:
         """Record a GTT operation with strictly enforced integer trigger_id."""
+        if isinstance(trigger_id, bool):
+            raise ValueError(
+                f"trigger_id must be strictly an integer (not bool), got {trigger_id!r}"
+            )
         if not isinstance(trigger_id, int):
             try:
                 trigger_id = int(trigger_id)
@@ -346,20 +360,29 @@ class SQLiteLedger:
         allocated_cash: float,
         trigger_id: int | None = None,
         expires_at: str | None = None,
+        sector: str | None = None,
     ) -> int:
         """Reserve cash for an active Stage 1 Buy GTT."""
         now = datetime.now(UTC).isoformat()
         normalized_expires = (
             _parse_utc_datetime(expires_at).isoformat() if expires_at is not None else None
         )
+        clean_sector = sector.strip() if isinstance(sector, str) and sector.strip() else None
         with self._get_connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO pending_buy_commits (
-                    tradingsymbol, allocated_cash, trigger_id, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    tradingsymbol, allocated_cash, trigger_id, sector, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (tradingsymbol.upper(), float(allocated_cash), trigger_id, now, normalized_expires),
+                (
+                    tradingsymbol.upper(),
+                    float(allocated_cash),
+                    trigger_id,
+                    clean_sector,
+                    now,
+                    normalized_expires,
+                ),
             )
             return cursor.lastrowid  # type: ignore
 

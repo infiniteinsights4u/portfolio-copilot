@@ -71,7 +71,7 @@ class JobScheduler:
             settings=self.settings,
         )
         self.risk_guard = risk_guard or RiskGuard()
-        self.dip_scanner = dip_scanner or TechnicalDipScanner()
+        self.dip_scanner = dip_scanner or self.settings.build_dip_scanner()
         self.alerts = alert_dispatcher or AlertDispatcher(self.settings)
 
         self._running = False

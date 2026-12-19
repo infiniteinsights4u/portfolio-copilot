@@ -1,5 +1,6 @@
 """Screener.in scraper for fundamental analysis of Indian stocks."""
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 
@@ -21,6 +22,8 @@ class FundamentalData:
     market_cap: float = 0  # in Cr
     current_price: float = 0
     pe_ratio: float = 0
+    pe_5yr_median: float | None = None
+    sector_peer_pe: float | None = None
     pb_ratio: float = 0
     dividend_yield: float = 0
 
@@ -34,7 +37,7 @@ class FundamentalData:
     profit_growth_3yr: float = 0
 
     # Financial Health
-    debt_to_equity: float = 0
+    debt_to_equity: float | None = None
     current_ratio: float = 0
     interest_coverage: float = 0
 
@@ -60,7 +63,15 @@ class FundamentalData:
 class ScreenerScraper:
     """Scraper for Screener.in fundamental data."""
 
-    def __init__(self):
+    def __init__(self, fallback_delay_seconds: float = 2.5):
+        """Initialize the scraper.
+
+        Args:
+            fallback_delay_seconds: Polite delay before the consolidated→standalone
+                fallback GET (double-request protection against rate limiting).
+                Pass 0.0 in tests.
+        """
+        self.fallback_delay_seconds = max(0.0, float(fallback_delay_seconds))
         self._client = httpx.AsyncClient(
             timeout=30.0,
             follow_redirects=True,
@@ -105,6 +116,7 @@ class ScreenerScraper:
 
             if response.status_code == 404:
                 used_consolidated = False
+                await asyncio.sleep(self.fallback_delay_seconds)
                 response = await self._client.get(standalone_url)
                 if response.status_code in (403, 429):
                     return FundamentalData(
@@ -122,6 +134,7 @@ class ScreenerScraper:
 
             # Standalone-only companies sometimes return an empty consolidated shell
             if used_consolidated and not self._has_any_core_ratio(data):
+                await asyncio.sleep(self.fallback_delay_seconds)
                 standalone_resp = await self._client.get(standalone_url)
                 if standalone_resp.status_code in (403, 429):
                     return FundamentalData(
@@ -194,12 +207,16 @@ class ScreenerScraper:
             "current price": ("current_price", self._parse_number),
             "stock p/e": ("pe_ratio", self._parse_number),
             "price to earning": ("pe_ratio", self._parse_number),
+            "5yr median p/e": ("pe_5yr_median", self._parse_optional_number),
+            "median p/e": ("pe_5yr_median", self._parse_optional_number),
+            "industry pe": ("sector_peer_pe", self._parse_optional_number),
+            "sector pe": ("sector_peer_pe", self._parse_optional_number),
             "book value": ("book_value", self._parse_number),
             "price to book": ("pb_ratio", self._parse_number),
             "dividend yield": ("dividend_yield", self._parse_percent),
             "roce": ("roce", self._parse_percent),
             "roe": ("roe", self._parse_percent),
-            "debt to equity": ("debt_to_equity", self._parse_number),
+            "debt to equity": ("debt_to_equity", self._parse_optional_number),
             "face value": ("face_value", self._parse_number),
             "high / low": ("high_52w", self._parse_high_low),
             "52 week high": ("high_52w", self._parse_number),
@@ -310,12 +327,33 @@ class ScreenerScraper:
             if industry_match:
                 data.industry = industry_match.group(1).strip()
 
+        if not data.sector or not data.industry:
+            peers_sub = soup.select_one("#peers p.sub")
+            if peers_sub:
+                sub_text = peers_sub.get_text(" ", strip=True)
+                if not data.sector:
+                    sec_m = re.search(r"Sector:\s*([^\n|]+)", sub_text, re.IGNORECASE)
+                    if sec_m:
+                        data.sector = sec_m.group(1).strip()
+                if not data.industry:
+                    ind_m = re.search(r"Industry:\s*([^\n|]+)", sub_text, re.IGNORECASE)
+                    if ind_m:
+                        data.industry = ind_m.group(1).strip()
+
+    def _parse_optional_number(self, text: str) -> float | None:
+        """Parse a numeric ratio from text, returning None when absent/non-numeric (e.g. '—', 'N/A')."""
+        cleaned = re.sub(r"[₹,\s]", "", text)
+        match = re.search(r"-?\d+(?:\.\d+)?", cleaned)
+        if match:
+            return float(match.group())
+        return None
+
     def _parse_number(self, text: str) -> float:
         """Parse a number from text."""
         # Remove commas and currency symbols
         cleaned = re.sub(r"[₹,\s]", "", text)
         # Extract number
-        match = re.search(r"-?[\d.]+", cleaned)
+        match = re.search(r"-?\d+(?:\.\d+)?", cleaned)
         if match:
             return float(match.group())
         return 0.0

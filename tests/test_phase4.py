@@ -367,6 +367,119 @@ class TestLangGraphHITLApprovalWorkflow:
         saver.close()
 
     @pytest.mark.asyncio
+    async def test_execute_gtt_node_idempotent_resume_skips_duplicate_placement(self, tmp_path: Path):
+        """A4: re-invoking execute_gtt_node with the same thread_id must not place twice."""
+        from src.agents.workflows.gtt_approval_workflow import execute_gtt_node
+        from src.config.settings import load_settings
+        from src.risk.risk_guard import OrderGeometry, SizingResult
+
+        db_path = tmp_path / "idem.db"
+        settings = load_settings(
+            cli_overrides={
+                "dry_run": True,
+                "db_path": str(db_path),
+                "audit_log_path": str(tmp_path / "idem_audit.jsonl"),
+            }
+        )
+
+        geometry = OrderGeometry(
+            buy_trigger=1540.0,
+            buy_limit=1547.7,
+            sl_trigger=1515.0,
+            sl_limit=1510.0,
+            target_trigger=1650.0,
+            target_limit=1646.7,
+            tick_size=0.05,
+        )
+        sizing = SizingResult(
+            quantity=10,
+            risk_cap_qty=10,
+            capital_cap_qty=10,
+            binding_constraint="CAPITAL_CAP",
+            worst_case_risk_per_share=30.0,
+            worst_case_risk_inr=300.0,
+            worst_case_risk_pct=0.0003,
+            capital_deployed_inr=15477.0,
+            capital_deployed_pct=0.015477,
+            reward_risk_ratio_worst=3.0,
+            reward_risk_ratio_trigger=3.5,
+        )
+        state = {
+            "symbol": "INFY",
+            "stage": 1,
+            "approval_decision": {"action": "approve"},
+            "order_geometry": geometry,
+            "sizing_result": sizing,
+            "old_trigger_id": None,
+        }
+        config = {
+            "configurable": {
+                "thread_id": "idem-thread-1",
+                "settings": settings,
+                "kite_client": None,
+            }
+        }
+
+        out1 = await execute_gtt_node(state, config)
+        res1 = out1["execution_result"]
+        assert out1["status"] == "APPROVED_AND_EXECUTED"
+        assert res1.success is True
+        assert res1.trigger_id is not None and res1.trigger_id > 0
+
+        # The idempotency key must be persisted in the settings.db_path ledger,
+        # namespaced by dry-run mode so it can never suppress a later live run.
+        ledger = SQLiteLedger(db_path)
+        assert ledger.has_executed_idempotency_key("idem-thread-1:1:INFY:dry") is True
+        assert ledger.has_executed_idempotency_key("idem-thread-1:1:INFY:live") is False
+
+        # Second invocation (checkpoint replay / UI double-click) skips placement.
+        out2 = await execute_gtt_node(state, config)
+        res2 = out2["execution_result"]
+        assert out2["status"] == "APPROVED_AND_EXECUTED"
+        assert res2.success is True
+        assert "idempotent skip" in res2.message
+        assert res2.trigger_id == res1.trigger_id
+
+    @pytest.mark.asyncio
+    async def test_execute_gtt_node_missing_client_fails_fast_in_live_mode(self, tmp_path: Path):
+        """A4: live-mode execution without an injected kite_client fails fast (reject exempt)."""
+        from src.agents.workflows.gtt_approval_workflow import execute_gtt_node
+        from src.broker.gtt_executor import GTTExecutionError
+        from src.config.settings import load_settings
+
+        settings = load_settings(
+            cli_overrides={
+                "dry_run": False,
+                "db_path": str(tmp_path / "live.db"),
+                "audit_log_path": str(tmp_path / "live_audit.jsonl"),
+            }
+        )
+        base_state = {
+            "symbol": "INFY",
+            "stage": 1,
+            "old_trigger_id": None,
+        }
+        config = {
+            "configurable": {
+                "thread_id": "live-thread-1",
+                "settings": settings,
+                "kite_client": None,
+            }
+        }
+
+        # Approve without a client in live mode: hard failure, no silent dry-run.
+        with pytest.raises(GTTExecutionError, match="kite_client was not provided"):
+            await execute_gtt_node(
+                {**base_state, "approval_decision": {"action": "approve"}}, config
+            )
+
+        # Reject needs no broker call, so it must still work without a client.
+        out = await execute_gtt_node(
+            {**base_state, "approval_decision": {"action": "reject"}}, config
+        )
+        assert out["status"] == "REJECTED_BY_USER"
+
+    @pytest.mark.asyncio
     async def test_hitl_edit_branch_revalidates_and_executes(self, tmp_path: Path):
         """Verify user edited parameters are re-validated through RiskGuard before execution."""
         db_path = tmp_path / "hitl_edit.db"

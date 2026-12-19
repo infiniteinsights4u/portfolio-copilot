@@ -554,8 +554,8 @@ async def handle_status(_client: KiteClient, _assistant: PortfolioAssistant) -> 
                 console.print(f"  - {sym}: {cnt}")
 
         console.print("\n[bold]Recent documents:[/bold]")
-        for i, (doc_id, content, meta) in enumerate(
-            zip(results["ids"][:5], results["documents"][:5], results["metadatas"][:5])
+        for i, (_doc_id, _content, meta) in enumerate(
+            zip(results["ids"][:5], results["documents"][:5], results["metadatas"][:5], strict=False)
         ):
             title = meta.get("title", "Untitled")[:50]
             source = meta.get("source", "?")

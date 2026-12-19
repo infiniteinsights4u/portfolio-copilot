@@ -14,10 +14,13 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from dotenv import dotenv_values, find_dotenv
+
+if TYPE_CHECKING:
+    from src.technicals.dip_scanner import TechnicalDipScanner
 
 logger = structlog.get_logger(__name__)
 
@@ -31,6 +34,10 @@ DEFAULT_MAX_RISK_PER_TRADE_PCT: float = 0.01  # 1% worst-case loss cap
 DEFAULT_MAX_POSITION_SIZE_PCT: float = 0.10   # 10% portfolio cap per single stock
 DEFAULT_MAX_SECTOR_SIZE_PCT: float = 0.25     # 25% portfolio cap per sector
 DEFAULT_DUPLICATE_ORDER_WINDOW_SEC: int = 30  # 30-second duplicate suppression
+# Gate 3 (dip scanner) — strict defaults; relax only via explicit env overrides.
+DEFAULT_DIP_SCANNER_DRAWDOWN_MIN: float = -15.0        # % below 52W peak (min dip)
+DEFAULT_DIP_SCANNER_DRAWDOWN_MAX: float = -5.0         # % below 52W peak (max dip)
+DEFAULT_DIP_SCANNER_REQUIRE_NEAR_SUPPORT: bool = True  # require support-proximity gate
 
 
 def _str_to_bool(val: Any, default: bool = False) -> bool:
@@ -60,6 +67,9 @@ class Settings:
     max_position_size_pct: float = DEFAULT_MAX_POSITION_SIZE_PCT
     max_sector_size_pct: float = DEFAULT_MAX_SECTOR_SIZE_PCT
     duplicate_order_window_sec: int = DEFAULT_DUPLICATE_ORDER_WINDOW_SEC
+    dip_scanner_drawdown_min: float = DEFAULT_DIP_SCANNER_DRAWDOWN_MIN
+    dip_scanner_drawdown_max: float = DEFAULT_DIP_SCANNER_DRAWDOWN_MAX
+    dip_scanner_require_near_support: bool = DEFAULT_DIP_SCANNER_REQUIRE_NEAR_SUPPORT
     llm_provider: str = "ollama"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3"
@@ -86,6 +96,18 @@ class Settings:
             warnings.warn(msg, UserWarning, stacklevel=2)
             return False
         return True
+
+    def build_dip_scanner(self) -> TechnicalDipScanner:
+        """Construct a TechnicalDipScanner honoring DIP_SCANNER_* overrides.
+
+        Defaults remain strict; operators can relax Gate 3 via env only.
+        """
+        from src.technicals.dip_scanner import TechnicalDipScanner
+
+        return TechnicalDipScanner(
+            drawdown_range=(self.dip_scanner_drawdown_min, self.dip_scanner_drawdown_max),
+            require_near_support=self.dip_scanner_require_near_support,
+        )
 
 
 def load_settings(
@@ -159,6 +181,24 @@ def load_settings(
             "DUPLICATE_ORDER_WINDOW_SEC",
             DEFAULT_DUPLICATE_ORDER_WINDOW_SEC,
             int,
+        ),
+        dip_scanner_drawdown_min=get_val(
+            "dip_scanner_drawdown_min",
+            "DIP_SCANNER_DRAWDOWN_MIN",
+            DEFAULT_DIP_SCANNER_DRAWDOWN_MIN,
+            float,
+        ),
+        dip_scanner_drawdown_max=get_val(
+            "dip_scanner_drawdown_max",
+            "DIP_SCANNER_DRAWDOWN_MAX",
+            DEFAULT_DIP_SCANNER_DRAWDOWN_MAX,
+            float,
+        ),
+        dip_scanner_require_near_support=get_val(
+            "dip_scanner_require_near_support",
+            "DIP_SCANNER_REQUIRE_NEAR_SUPPORT",
+            DEFAULT_DIP_SCANNER_REQUIRE_NEAR_SUPPORT,
+            _str_to_bool,
         ),
         llm_provider=get_val("llm_provider", "LLM_PROVIDER", "ollama", str),
         ollama_base_url=get_val("ollama_base_url", "OLLAMA_BASE_URL", "http://localhost:11434", str),

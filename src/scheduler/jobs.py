@@ -37,7 +37,7 @@ import pandas as pd
 import structlog
 
 from src.broker.gtt_executor import GTTExecutor, GTTOrderPayload
-from src.broker.kite_mcp_client import KiteMCPClient
+from src.broker.kite_mcp_client import KiteBrokerError, KiteMCPClient
 from src.config.settings import Settings, get_settings
 from src.data.bhavcopy import BhavcopyDateMismatchError, normalize_date
 from src.risk.risk_guard import (
@@ -243,6 +243,23 @@ async def run_post_cas_reconciliation_job(
             res = await kite_client.get_gtts()
             if isinstance(res, list):
                 active_gtts = res
+        except KiteBrokerError as e:
+            # FAIL-CLOSED: a broker error is NOT an empty book. Reconciliation
+            # cannot proceed — alert instead of silently skipping Stage-1 fills
+            # and Part B unfilled-SL detection.
+            logger.error("post_cas_fetch_gtts_broker_error", error=str(e))
+            details["gtt_fetch_failed"] = True
+            m = await alerts.dispatch(
+                title="CRITICAL: Post-CAS GTT fetch failed — reconciliation skipped",
+                message=(
+                    f"Could not fetch active GTTs from broker ({e}). "
+                    "Stage-1 fill reconciliation and unfilled-SL detection were NOT performed. "
+                    "Manual reconciliation required."
+                ),
+                severity=AlertSeverity.CRITICAL,
+                metadata={"error": str(e)},
+            )
+            dispatched.append(m)
         except Exception as e:
             logger.error("post_cas_fetch_gtts_failed", error=str(e))
 
@@ -441,7 +458,7 @@ async def run_eod_bhavcopy_dip_scan_job(
     """Execute 18:15 PM IST EOD Bhavcopy dip scan routine."""
     cfg = settings or get_settings()
     _db = ledger or SQLiteLedger(cfg.db_path)
-    scanner = dip_scanner or TechnicalDipScanner()
+    scanner = dip_scanner or cfg.build_dip_scanner()
     alerts = alert_dispatcher or AlertDispatcher(cfg)
     now_ist = datetime.now(IST)
     iso_now = now_ist.isoformat()

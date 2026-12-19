@@ -116,10 +116,18 @@ def _render_pending_approvals(kite_client: KiteClient) -> None:
         def on_decision(decision: dict[str, Any]) -> None:
             settings = get_settings()
             saver = DurableSqliteSaver(settings.db_path)
+            # Pass the live MCP client and settings through to execute_gtt_node —
+            # without these, live (non-dry-run) resume raises GTTExecutionError
+            # and dry-run audit writes land on hardcoded default paths.
+            configurable: dict[str, Any] = {
+                "thread_id": thread_id,
+                "kite_client": kite_client,
+                "settings": settings,
+            }
             try:
                 workflow = create_gtt_approval_workflow()
                 graph = workflow.compile(checkpointer=saver)
-                run_async(graph.ainvoke(Command(resume=decision), config={"configurable": {"thread_id": thread_id}}))
+                run_async(graph.ainvoke(Command(resume=decision), config={"configurable": configurable}))
                 SessionManager.remove_pending_approval(thread_id)
                 st.success(f"GTT decision '{decision.get('action')}' executed successfully.")
                 st.rerun()

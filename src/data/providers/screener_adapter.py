@@ -119,7 +119,9 @@ class ScreenerAdapter(FundamentalDataProvider):
 
     async def _get_scraper(self) -> ScreenerScraper:
         if self.scraper is None:
-            self.scraper = ScreenerScraper()
+            # Pass the adapter's pacing budget to the scraper so the
+            # consolidated→standalone fallback GET is also paced.
+            self.scraper = ScreenerScraper(fallback_delay_seconds=self.min_pacing_seconds)
         return self.scraper
 
     async def close(self) -> None:

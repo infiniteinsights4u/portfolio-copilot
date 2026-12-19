@@ -1,5 +1,6 @@
 """Fundamental Analysis Agent using screener.in data, news, and LLM synthesis."""
 
+import math
 import operator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,7 +181,7 @@ def analyze_fundamentals(data: FundamentalData) -> FundamentalScore:
     score.growth_score = max(-2, min(2, score.growth_score))
 
     # 4. Financial Health Analysis
-    if data.debt_to_equity >= 0:
+    if data.debt_to_equity is not None and data.debt_to_equity >= 0:
         if data.debt_to_equity < 0.5:
             score.financial_health_score += 2
             score.financial_health_notes.append(
@@ -198,6 +199,8 @@ def analyze_fundamentals(data: FundamentalData) -> FundamentalScore:
             score.financial_health_notes.append(
                 f"High debt with D/E of {data.debt_to_equity:.2f}"
             )
+    elif data.debt_to_equity is None:
+        score.financial_health_notes.append("Debt/Equity unavailable (not scored)")
 
     if data.current_ratio > 0:
         if data.current_ratio >= 2:
@@ -245,6 +248,158 @@ def analyze_fundamentals(data: FundamentalData) -> FundamentalScore:
     return score
 
 
+_FINANCIAL_SECTOR_KEYWORDS: tuple[str, ...] = (
+    "bank",
+    "nbfc",
+    "financial",
+    "finance",
+    "insurance",
+    "fintech",
+    "capital market",
+    "broking",
+    "asset management",
+)
+
+
+@dataclass
+class Gate1FilterResult:
+    """Deterministic Gate 1 (Fundamental Quality & Valuation) evaluation."""
+
+    symbol: str
+    passed: bool
+    checks: dict[str, bool] = field(default_factory=dict)
+    reasons: list[str] = field(default_factory=list)
+    is_financial_sector: bool = False
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_financial_or_nbfc(data: FundamentalData) -> bool:
+    text = f"{data.sector} {data.industry}".lower()
+    return any(kw in text for kw in _FINANCIAL_SECTOR_KEYWORDS)
+
+
+def evaluate_gate1_fundamentals(
+    data: FundamentalData,
+    *,
+    min_market_cap_cr: float = 5000.0,
+    min_roce_pct: float = 15.0,
+    min_roe_pct: float = 15.0,
+    max_debt_to_equity: float = 0.5,
+    require_pe_benchmark: bool = False,
+    pe_5yr_median: float | None = None,
+    sector_peer_pe: float | None = None,
+) -> Gate1FilterResult:
+    """Apply Plan Gate 1 hard quality & valuation filters deterministically."""
+    symbol = data.symbol.strip().upper()
+    if data.error:
+        return Gate1FilterResult(
+            symbol=symbol,
+            passed=False,
+            checks={"no_error": False},
+            reasons=[f"Fundamental data unavailable/error: {data.error}"],
+        )
+
+    is_fin = _is_financial_or_nbfc(data)
+    checks: dict[str, bool] = {"no_error": True}
+    reasons: list[str] = []
+
+    # 1. Market Cap >= ₹5,000 Cr
+    mcap_ok = _is_finite_number(data.market_cap) and data.market_cap >= min_market_cap_cr
+    checks["market_cap"] = mcap_ok
+    if _is_finite_number(data.market_cap):
+        reasons.append(
+            f"Market Cap ₹{data.market_cap:,.0f} Cr {'meets' if mcap_ok else 'below'} ₹{min_market_cap_cr:,.0f} Cr"
+        )
+    else:
+        reasons.append(f"Market Cap {data.market_cap} invalid/non-finite")
+
+    # 2. ROCE >= 15% and ROE >= 15%
+    roce_ok = _is_finite_number(data.roce) and data.roce >= min_roce_pct
+    checks["roce"] = roce_ok
+    if _is_finite_number(data.roce):
+        reasons.append(f"ROCE {data.roce:.1f}% {'meets' if roce_ok else 'below'} {min_roce_pct:.1f}%")
+    else:
+        reasons.append(f"ROCE {data.roce} invalid/non-finite")
+
+    roe_ok = _is_finite_number(data.roe) and data.roe >= min_roe_pct
+    checks["roe"] = roe_ok
+    if _is_finite_number(data.roe):
+        reasons.append(f"ROE {data.roe:.1f}% {'meets' if roe_ok else 'below'} {min_roe_pct:.1f}%")
+    else:
+        reasons.append(f"ROE {data.roe} invalid/non-finite")
+
+    # 3. Debt/Equity <= 0.5 (excluding financials/NBFCs; fail-closed if missing)
+    if is_fin:
+        de_ok = True
+        checks["debt_to_equity"] = True
+        reasons.append("Debt/Equity check exempted for financial/NBFC sector")
+    elif data.debt_to_equity is None:
+        de_ok = False
+        checks["debt_to_equity"] = False
+        reasons.append("Debt/Equity unavailable (cannot verify <= 0.50)")
+    elif not _is_finite_number(data.debt_to_equity):
+        de_ok = False
+        checks["debt_to_equity"] = False
+        reasons.append(f"Debt/Equity {data.debt_to_equity} invalid/non-finite")
+    else:
+        de_ok = 0.0 <= data.debt_to_equity <= max_debt_to_equity
+        checks["debt_to_equity"] = de_ok
+        reasons.append(
+            f"Debt/Equity {data.debt_to_equity:.2f} {'meets' if de_ok else 'exceeds'} {max_debt_to_equity:.2f}"
+        )
+
+    # 4. Positive 3-year revenue and profit growth
+    rev_ok = _is_finite_number(data.revenue_growth_3yr) and data.revenue_growth_3yr > 0.0
+    checks["revenue_growth_3yr"] = rev_ok
+    if _is_finite_number(data.revenue_growth_3yr):
+        reasons.append(
+            f"3Y Revenue growth {data.revenue_growth_3yr:.1f}% ({'positive' if rev_ok else 'non-positive'})"
+        )
+    else:
+        reasons.append(f"3Y Revenue growth {data.revenue_growth_3yr} invalid/non-finite")
+
+    prof_ok = _is_finite_number(data.profit_growth_3yr) and data.profit_growth_3yr > 0.0
+    checks["profit_growth_3yr"] = prof_ok
+    if _is_finite_number(data.profit_growth_3yr):
+        reasons.append(
+            f"3Y Profit growth {data.profit_growth_3yr:.1f}% ({'positive' if prof_ok else 'non-positive'})"
+        )
+    else:
+        reasons.append(f"3Y Profit growth {data.profit_growth_3yr} invalid/non-finite")
+
+    # 5. Valuation below 5-year median P/E or sector peer average (when available)
+    med_pe = pe_5yr_median if pe_5yr_median is not None else data.pe_5yr_median
+    peer_pe = sector_peer_pe if sector_peer_pe is not None else data.sector_peer_pe
+    benchmarks = [b for b in (med_pe, peer_pe) if _is_finite_number(b) and b > 0]
+    if not _is_finite_number(data.pe_ratio) or data.pe_ratio <= 0:
+        pe_ok = False
+        reasons.append(f"P/E {data.pe_ratio} invalid/non-positive")
+    elif benchmarks:
+        pe_ok = any(data.pe_ratio < b for b in benchmarks)
+        reasons.append(
+            f"P/E {data.pe_ratio:.1f} {'below' if pe_ok else 'above'} benchmark(s) {benchmarks}"
+        )
+    elif require_pe_benchmark:
+        pe_ok = False
+        reasons.append("5Y median P/E and sector peer P/E unavailable (required)")
+    else:
+        pe_ok = True
+        reasons.append("5Y median P/E and sector peer P/E unavailable (optional relative check skipped)")
+    checks["valuation_pe"] = pe_ok
+
+    passed = all(checks.values())
+    return Gate1FilterResult(
+        symbol=symbol,
+        passed=passed,
+        checks=checks,
+        reasons=reasons,
+        is_financial_sector=is_fin,
+    )
+
+
 def format_fundamentals_for_llm(data: FundamentalData, score: FundamentalScore) -> str:
     """Format fundamental data as context for LLM."""
     lines = []
@@ -272,7 +427,7 @@ def format_fundamentals_for_llm(data: FundamentalData, score: FundamentalScore) 
         lines.append(f"- ROE: {data.roe:.1f}%")
     if data.roce > 0:
         lines.append(f"- ROCE: {data.roce:.1f}%")
-    if data.debt_to_equity >= 0:
+    if data.debt_to_equity is not None and data.debt_to_equity >= 0:
         lines.append(f"- Debt/Equity: {data.debt_to_equity:.2f}")
     if data.promoter_holding > 0:
         lines.append(f"- Promoter Holding: {data.promoter_holding:.1f}%")
@@ -337,9 +492,24 @@ _screener_adapter_db_path: Path | None = None
 
 
 def get_screener_adapter(db_path: str | Path | None = None) -> ScreenerAdapter:
-    """Get or create singleton ScreenerAdapter with SQLite quarterly caching."""
+    """Get or create the process-wide singleton ScreenerAdapter.
+
+    The singleton is only used for the default ``settings.db_path`` database and
+    is intentionally kept open until :func:`close_screener_adapter` runs at
+    application shutdown. A ``db_path`` override is NOT supported here because
+    closing an async adapter from this synchronous accessor would be unsafe
+    under concurrent use; callers must construct an owned local
+    :class:`ScreenerAdapter` for custom database paths instead.
+    """
     global _screener_adapter, _screener_adapter_db_path
     target_db = Path(db_path) if db_path is not None else get_settings().db_path
+    default_db = get_settings().db_path
+    if Path(target_db) != Path(default_db):
+        msg = (
+            "get_screener_adapter() only serves the default settings.db_path; "
+            "construct an owned ScreenerAdapter for custom db_path overrides."
+        )
+        raise ValueError(msg)
     if _screener_adapter is None or _screener_adapter_db_path != target_db:
         _screener_adapter = ScreenerAdapter(ledger=SQLiteLedger(target_db))
         _screener_adapter_db_path = target_db
@@ -370,15 +540,24 @@ async def fetch_fundamentals_node(
     configurable = (config or {}).get("configurable", {})
     injected_provider: FundamentalDataProvider | None = configurable.get("fundamental_provider")
 
+    custom_db = configurable.get("db_path")
+    default_db = Path(get_settings().db_path)
+
     try:
         if injected_provider is not None:
             fundamentals = await injected_provider.get_fundamentals(symbol)
-        else:
-            adapter = get_screener_adapter(db_path=configurable.get("db_path"))
+        elif custom_db is not None and Path(custom_db) != default_db:
+            # Non-default database: construct an owned adapter and close it after use.
+            adapter = ScreenerAdapter(ledger=SQLiteLedger(Path(custom_db)))
             try:
                 fundamentals = await adapter.get_fundamentals(symbol)
             finally:
                 await adapter.close()
+        else:
+            # Default database: shared singleton stays open until shutdown
+            # (close_screener_adapter()); do NOT close it here.
+            adapter = get_screener_adapter()
+            fundamentals = await adapter.get_fundamentals(symbol)
     except ScreenerRateLimitError as exc:
         fundamentals = FundamentalData(symbol=symbol.upper(), error=str(exc))
     except Exception as exc:

@@ -32,11 +32,11 @@ def chunk_by_tokens(
     # Using re.finditer to capture exact positions in original text
     words = []
     word_start_offsets = []
-    
+
     for match in re.finditer(r'\S+', text):
         words.append(match.group())
         word_start_offsets.append(match.start())
-    
+
     chunks = []
 
     if len(words) <= chunk_size:
