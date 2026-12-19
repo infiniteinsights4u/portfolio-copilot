@@ -50,6 +50,10 @@ class GTTOrderPayload:
     stage: int = 1  # 1 (Dip Entry) or 2 (Post-fill OCO)
     thesis: str | None = None
     allocated_cash: float = 0.0
+    # Sector of the underlying stock, persisted into pending_buy_commits.sector
+    # so RiskGuard's sector-concentration cap fallback can sum live commits.
+    # Optional/None keeps existing callers working (column remains NULL).
+    sector: str | None = None
 
 
 @dataclass
@@ -176,6 +180,7 @@ class GTTExecutor:
                     tradingsymbol=symbol,
                     allocated_cash=allocated,
                     trigger_id=mock_id,
+                    sector=payload.sector,
                 )
 
             return GTTExecutionResult(
@@ -250,6 +255,7 @@ class GTTExecutor:
                 tradingsymbol=symbol,
                 allocated_cash=allocated,
                 trigger_id=trigger_id,
+                sector=payload.sector,
             )
 
         return GTTExecutionResult(

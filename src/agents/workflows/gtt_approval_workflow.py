@@ -20,7 +20,7 @@ from langgraph.types import interrupt
 
 from src.audit.trade_logger import TradeAuditLogger
 from src.broker.gtt_executor import GTTExecutionError, GTTExecutionResult, GTTExecutor, GTTOrderPayload
-from src.config.settings import Settings, load_settings
+from src.config.settings import Settings, get_settings
 from src.risk.risk_guard import (
     GTTStage,
     OrderGeometry,
@@ -37,6 +37,47 @@ logger = structlog.get_logger(__name__)
 def replace_value(current: Any, new: Any) -> Any:
     """Reducer that replaces previous value."""
     return new
+
+
+_SECTOR_PLACEHOLDERS = {"", "other", "n/a", "na", "-", "unknown"}
+
+
+def resolve_order_sector(symbol: str, ledger: SQLiteLedger, state_sector: str | None = None) -> str | None:
+    """Best-effort sector lookup for a symbol at GTT execution time.
+
+    Resolution order:
+    1. ``state_sector`` already supplied in the workflow state by the caller.
+    2. Persisted screener cache (``FundamentalData.sector`` cached by
+       ScreenerAdapter in the same SQLite database).
+    3. The static ``STOCK_SECTORS`` map used by the watchlist agent.
+
+    Returns None when the sector is genuinely unavailable — the
+    pending_buy_commits.sector column stays NULL and
+    RiskGuard's sector-cap fallback simply cannot sum it.
+    """
+    if isinstance(state_sector, str) and state_sector.strip().lower() not in _SECTOR_PLACEHOLDERS:
+        return state_sector.strip()
+
+    try:
+        cached = ledger.get_screener_cache(symbol)
+    except Exception:
+        logger.warning("sector_screener_cache_read_failed", symbol=symbol)
+        cached = None
+    if isinstance(cached, dict):
+        sec = cached.get("sector")
+        if isinstance(sec, str) and sec.strip().lower() not in _SECTOR_PLACEHOLDERS:
+            return sec.strip()
+
+    try:
+        from src.agents.workflows.watchlist_suggestion import STOCK_SECTORS
+
+        sec = STOCK_SECTORS.get(symbol.strip().upper())
+        if isinstance(sec, str) and sec.strip().lower() not in _SECTOR_PLACEHOLDERS:
+            return sec.strip()
+    except Exception:
+        logger.warning("sector_static_map_lookup_failed", symbol=symbol)
+
+    return None
 
 
 class GTTWorkflowState(TypedDict):
@@ -89,7 +130,10 @@ async def research_node(
     updates: dict[str, Any] = {"steps_completed": ["research_node"]}
 
     if df is not None and isinstance(df, pd.DataFrame) and not df.empty:
-        research_settings: Settings = configurable.get("settings") or load_settings()
+        # Use get_settings() (matches technical_dip_agent.py / scheduler.jobs) so
+        # _CLI_OVERRIDES (dry_run, db_path, DIP_SCANNER_*) are applied when the
+        # caller omits configurable["settings"].
+        research_settings: Settings = configurable.get("settings") or get_settings()
         scanner = research_settings.build_dip_scanner()
         scan_res = scanner.evaluate(df, symbol=symbol)
         if not state.get("cmp"):
@@ -115,6 +159,7 @@ async def risk_guard_node(
 ) -> dict[str, Any]:
     """Validate candidate deterministically against statutory risk rules and position sizing."""
     symbol = state["symbol"].upper()
+    configurable = config.get("configurable", {})
     stage = GTTStage.STAGE_1_BUY_DIP if state.get("stage", 1) == 1 else GTTStage.STAGE_2_SELL_OCO
     cmp = float(state.get("cmp", 0.0))
     atr = float(state.get("atr", cmp * 0.02))
@@ -124,7 +169,12 @@ async def risk_guard_node(
     upper_circuit = float(state.get("upper_circuit", cmp * 1.20))
     corporate_events = state.get("bse_events") or []
 
-    risk_guard = RiskGuard()
+    # Use the DB from settings so pending-GTT cash / stock / sector commit
+    # fallbacks and gtt_proposals duplicate suppression read/write the same
+    # database the UI, checkpointer and executor use.
+    risk_settings: Settings = configurable.get("settings") or get_settings()
+    risk_ledger = configurable.get("ledger") or SQLiteLedger(risk_settings.db_path)
+    risk_guard = RiskGuard(ledger=risk_ledger)
     req = RiskValidationRequest(
         tradingsymbol=symbol,
         stage=stage,
@@ -158,6 +208,10 @@ async def risk_guard_node(
     geom = val_res.geometry
     sizing = val_res.sizing
     gtt_payload = val_res.proposal_payload
+
+    # NOTE: validate_and_size() already invokes risk_guard.record_proposal()
+    # internally on success, so with the ledger attached above every validated
+    # proposal is persisted to gtt_proposals (rejections returned above do not).
 
     proposal_payload = {
         "tradingsymbol": symbol,
@@ -251,8 +305,16 @@ async def execute_gtt_node(
 
     configurable = config.get("configurable", {})
     kite_client = configurable.get("kite_client")
-    settings: Settings = configurable.get("settings") or load_settings()
-    thread_id = str(configurable.get("thread_id") or "adhoc")
+    # Use get_settings() (matches technical_dip_agent.py / scheduler.jobs) so
+    # _CLI_OVERRIDES (dry_run, db_path, DIP_SCANNER_*) are applied when the
+    # caller omits configurable["settings"].
+    settings: Settings = configurable.get("settings") or get_settings()
+    # Only a REAL thread_id enables the idempotency gate. Ad-hoc callers that
+    # omit thread_id must NOT share a sentinel namespace (e.g. "adhoc:1:INFY:live"),
+    # otherwise one placement would permanently poison every later Stage-1 order
+    # for that symbol via "idempotent skip". See the idempotency gate below.
+    thread_id = str(configurable.get("thread_id") or "").strip()
+    has_real_thread = bool(thread_id) and thread_id != "adhoc"
 
     # Use the DB from settings (not the hardcoded default) so audit rows and
     # idempotency keys land in the same database the UI/checkpointer uses.
@@ -270,7 +332,7 @@ async def execute_gtt_node(
         # cannot place live orders (REJECT needs no broker call).
         logger.error("gtt_execute_missing_kite_client", symbol=symbol, stage=stage)
         raise GTTExecutionError(
-            " kite_client was not provided in the workflow 'configurable'. "
+            "kite_client was not provided in the workflow 'configurable'. "
             "Live GTT execution requires an authenticated KiteMCPClient; "
             "resume the approval with configurable={'kite_client': client, ...} "
             "or enable dry_run in settings."
@@ -323,8 +385,13 @@ async def execute_gtt_node(
         new_buy_trigger = overrides.get("buy_trigger", state.get("buy_trigger"))
         new_target_trigger = overrides.get("target_trigger", state.get("target_trigger"))
 
-        # Re-run RiskGuard validation
-        risk_guard = RiskGuard()
+        # Re-run RiskGuard validation with the ledger attached so the
+        # pending-commit caps read the live database. duplicate_window_sec=0
+        # disables the 30s dedup gate HERE ONLY: an edit re-validates the SAME
+        # in-flight proposal (its original validation just recorded a row in
+        # gtt_proposals), so treating it as a "duplicate" would be a false
+        # positive that permanently blocks legitimate edits.
+        risk_guard = RiskGuard(ledger=ledger, duplicate_window_sec=0)
         req = RiskValidationRequest(
             tradingsymbol=symbol,
             stage=GTTStage.STAGE_1_BUY_DIP if stage == 1 else GTTStage.STAGE_2_SELL_OCO,
@@ -352,6 +419,9 @@ async def execute_gtt_node(
                 "steps_completed": ["execute_gtt_node"],
             }
 
+        # validate_and_size() records the proposal internally on success
+        # (ledger attached above), so no explicit record_proposal() here.
+
         # Override geometry & sizing
         geom = val_res.geometry
         sizing = val_res.sizing
@@ -359,6 +429,12 @@ async def execute_gtt_node(
         # 3. APPROVE Branch (Use validated geometry)
         geom = state["order_geometry"]
         sizing = state["sizing_result"]
+
+    # Resolve the symbol's sector so the Stage-1 cash commitment lands in
+    # pending_buy_commits.sector (RiskGuard's 25% sector-cap fallback
+    # otherwise sums to 0.0 for live placements). Falls back to the
+    # persisted screener cache, then the static watchlist sector map.
+    order_sector = resolve_order_sector(symbol, ledger, state_sector=state.get("sector"))
 
     # Construct order payload
     if stage == 1:
@@ -375,6 +451,7 @@ async def execute_gtt_node(
             stage=1,
             thesis=state.get("thesis"),
             allocated_cash=sizing.capital_deployed_inr,
+            sector=order_sector,
         )
     else:
         # Stage 2 Two-Leg Sell OCO
@@ -396,33 +473,43 @@ async def execute_gtt_node(
     # namespaced by execution mode ("dry"/"live") so a DRY_RUN record never
     # suppresses a later live placement if a thread_id is reused after the
     # dry_run flag is flipped.
-    mode = "dry" if settings.dry_run else "live"
-    idempotency_key = f"{thread_id}:{stage}:{symbol}:{mode}"
-    if ledger.has_executed_idempotency_key(idempotency_key):
-        existing = ledger.get_idempotency_record(idempotency_key) or {}
-        logger.warning(
-            "gtt_execution_skipped_idempotent",
-            idempotency_key=idempotency_key,
-            symbol=symbol,
-            stage=stage,
-        )
-        res = GTTExecutionResult(
-            success=True,
-            action="PLACE",
-            stage=stage,
-            tradingsymbol=symbol,
-            trigger_id=existing.get("trigger_id"),
-            dry_run=bool(settings.dry_run),
-            status=str(existing.get("status", "EXECUTED")),
-            message=f"GTT execution for {symbol} already completed (idempotent skip).",
-            details={"idempotency_key": idempotency_key},
-        )
-        return {
-            "execution_result": res,
-            "status": "APPROVED_AND_EXECUTED",
-            "error": None,
-            "steps_completed": ["execute_gtt_node"],
-        }
+    #
+    # IMPORTANT: the gate applies ONLY when a real (non-empty, non-"adhoc")
+    # thread_id is supplied. Ad-hoc invocations without a thread context skip
+    # lookup/insert entirely and always place (dry-run unaffected). If the
+    # "adhoc" sentinel had been persisted as the key, every future Stage-1
+    # live placement for that symbol would silently return the stale
+    # trigger_id without placing an order. Callers needing replay-safety must
+    # pass an explicit thread_id via configurable.
+    idempotency_key = ""
+    if has_real_thread:
+        mode = "dry" if settings.dry_run else "live"
+        idempotency_key = f"{thread_id}:{stage}:{symbol}:{mode}"
+        if ledger.has_executed_idempotency_key(idempotency_key):
+            existing = ledger.get_idempotency_record(idempotency_key) or {}
+            logger.warning(
+                "gtt_execution_skipped_idempotent",
+                idempotency_key=idempotency_key,
+                symbol=symbol,
+                stage=stage,
+            )
+            res = GTTExecutionResult(
+                success=True,
+                action="PLACE",
+                stage=stage,
+                tradingsymbol=symbol,
+                trigger_id=existing.get("trigger_id"),
+                dry_run=bool(settings.dry_run),
+                status=str(existing.get("status", "EXECUTED")),
+                message=f"GTT execution for {symbol} already completed (idempotent skip).",
+                details={"idempotency_key": idempotency_key},
+            )
+            return {
+                "execution_result": res,
+                "status": "APPROVED_AND_EXECUTED",
+                "error": None,
+                "steps_completed": ["execute_gtt_node"],
+            }
 
     # Place or Place-Verify-Delete
     old_id = state.get("old_trigger_id")
@@ -432,7 +519,8 @@ async def execute_gtt_node(
         res = await executor.place_gtt(order_payload)
 
     # Record idempotency key after successful execution (dry-run included).
-    if res.success:
+    # Skipped for ad-hoc calls with no real thread_id (see gate comment above).
+    if res.success and idempotency_key:
         ledger.record_idempotency_key(
             idempotency_key,
             symbol,

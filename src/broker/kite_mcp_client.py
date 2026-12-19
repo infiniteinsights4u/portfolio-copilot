@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import anyio
+import httpcore
+import httpx
 import structlog
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -32,6 +35,7 @@ from langchain_mcp_adapters.interceptors import (
     ToolCallInterceptor as BaseToolCallInterceptor,
 )
 from langchain_mcp_adapters.tools import load_mcp_tools
+from mcp.shared.exceptions import McpError
 
 from src.config.settings import get_settings
 
@@ -136,9 +140,11 @@ class KiteMCPSessionError(Exception):
 # Human phrases ("rate limit", "cloudflare", "gateway timeout") and exception
 # response.status_code are covered separately by _TRANSIENT_ERROR_PHRASES /
 # _TRANSIENT_HTTP_CODES in _is_transient_error.
+# Trailing "." is allowed ("HTTP 502." at sentence end) but a decimal
+# continuation ("522.00") must still be rejected, hence (?!.\d)(?!\d)\b.
 _TRANSIENT_CODE_RE = re.compile(
     r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s*code)?|error(?:\s*code)?|code|returned)"
-    r"\s*[:=]?\s*(?:429|502|503|504|522)(?![\d.])\b",
+    r"\s*[:=]?\s*(?:429|502|503|504|522)(?!\.\d)(?!\d)\b",
     re.IGNORECASE,
 )
 _TRANSIENT_ERROR_PHRASES: tuple[str, ...] = (
@@ -159,6 +165,33 @@ _SESSION_DEAD_RE = re.compile(
     r"end of stream|closed resource|"
     r"httpx\.|connect(?:ion)?error|all connection attempts failed|"
     r"server disconnected|stream (?:error|disconnected)",
+    re.IGNORECASE,
+)
+
+# True transport/disconnect exception types that unambiguously indicate the
+# persistent Streamable HTTP session died. Matched by class (not by root
+# module) so protocol-level mcp.shared.exceptions.McpError (e.g. JSON-RPC
+# -32602) and exceptions carrying a response (httpx.HTTPStatusError with
+# 429/502/503/504/522) never tear down a healthy session. httpcore
+# ReadError/WriteError derive from NetworkError, so the bases suffice; this
+# httpcore version exposes ReadTimeout/WriteTimeout (no ReadTimeoutError).
+_SESSION_DEAD_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
+    httpx.TransportError,
+    httpcore.NetworkError,
+    httpcore.RemoteProtocolError,
+    httpcore.ReadTimeout,
+    httpcore.WriteTimeout,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
+)
+
+# Narrow explicit phrases that treat a *successful* (isError=False) result as
+# a dead session. Deliberately stricter than _SESSION_DEAD_RE: successful
+# responses legitimately quote transport words (e.g. an order status_message
+# containing "connection reset") and must not kill a healthy session.
+_SESSION_DEAD_OK_RESULT_RE = re.compile(
+    r"mcp\s+session\s+(?:expired|closed|terminated|not found)",
     re.IGNORECASE,
 )
 
@@ -261,10 +294,20 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
 
     @staticmethod
     def _is_session_dead_error(text: str, exc: BaseException | None = None) -> bool:
+        """Classify whether ``exc``/``text`` indicates a dead persistent session.
+
+        Only true transport/disconnect exception types (_SESSION_DEAD_EXCEPTION_TYPES)
+        classify as session-dead by type. Exceptions carrying a response
+        (e.g. httpx.HTTPStatusError with 429/502/503/504/522) and protocol-level
+        mcp.shared.exceptions.McpError (e.g. JSON-RPC -32602 invalid params)
+        are explicitly excluded — they belong to the retry/deterministic-error
+        paths and must not tear down a healthy session. The string pattern is
+        kept only as a fallback for wrapped connection errors.
+        """
         if exc is not None and not isinstance(exc, (ProhibitedToolError, AuthenticationError)):
-            module = exc.__class__.__module__.lower()
-            root_module = module.split(".")[0] if module else ""
-            if root_module in ("mcp", "httpx", "httpcore", "anyio"):
+            if isinstance(exc, McpError) or hasattr(exc, "response"):
+                return False
+            if isinstance(exc, _SESSION_DEAD_EXCEPTION_TYPES):
                 return True
         return _SESSION_DEAD_RE.search(text) is not None
 
@@ -329,18 +372,11 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                 raise
             except Exception as e:
                 err_text = str(e)
-                if _SESSION_DEAD_RE.search(err_text) is not None:
-                    self._raise_for_session_dead(request.name, e)
 
-                if self._is_auth_error(err_text):
-                    self._notify_auth_error()
-                    raise AuthenticationError(
-                        f"Kite session expired or not authenticated: {e}"
-                    ) from e
-
-                if self._is_session_dead_error(err_text, e):
-                    self._raise_for_session_dead(request.name, e)
-
+                # Evaluate the retryable path BEFORE session-dead detection:
+                # transient HTTP statuses (429/502/503/504/522) carried on a
+                # response must retry with exponential backoff instead of
+                # triggering _raise_for_session_dead on a healthy session.
                 if attempt < self.max_retries and self._retryable_exception(
                     err_text, e, is_write=is_write
                 ):
@@ -354,6 +390,19 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                     await asyncio.sleep(backoff)
                     backoff *= self.backoff_multiplier
                     continue
+
+                if _SESSION_DEAD_RE.search(err_text) is not None:
+                    self._raise_for_session_dead(request.name, e)
+
+                if self._is_auth_error(err_text):
+                    self._notify_auth_error()
+                    raise AuthenticationError(
+                        f"Kite session expired or not authenticated: {e}"
+                    ) from e
+
+                if self._is_session_dead_error(err_text, e):
+                    self._raise_for_session_dead(request.name, e)
+
                 raise
 
             should_retry = self._process_result(
@@ -402,7 +451,14 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
         text = extract_tool_result_text(result)
         is_err = bool(getattr(result, "isError", False))
 
-        if self._is_session_dead_error(text):
+        if is_err:
+            if self._is_session_dead_error(text):
+                self._raise_for_session_dead(tool_name, RuntimeError(text))
+        elif _SESSION_DEAD_OK_RESULT_RE.search(text) is not None:
+            # Success path: only the narrow explicit "mcp session ..." phrases
+            # count as session death. Generic transport patterns in an
+            # otherwise-successful payload (e.g. a status_message quoting
+            # "connection reset") must not tear down a healthy session.
             self._raise_for_session_dead(tool_name, RuntimeError(text))
 
         if self._is_auth_error(text) and (
@@ -439,11 +495,6 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
 
         return False
 
-    @staticmethod
-    def _is_transient_http_error(text: str) -> bool:
-        """True only for isError results that cite an explicit HTTP status."""
-        return _TRANSIENT_CODE_RE.search(text) is not None
-
     async def execute_with_retry(
         self,
         call_fn: Callable[..., Any],
@@ -467,18 +518,11 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                 raise
             except Exception as e:
                 err_text = str(e)
-                if _SESSION_DEAD_RE.search(err_text) is not None:
-                    self._raise_for_session_dead(tool_name, e)
 
-                if self._is_auth_error(err_text):
-                    self._notify_auth_error()
-                    raise AuthenticationError(
-                        f"Kite session expired or not authenticated: {e}"
-                    ) from e
-
-                if self._is_session_dead_error(err_text, e):
-                    self._raise_for_session_dead(tool_name, e)
-
+                # Evaluate the retryable path BEFORE session-dead detection:
+                # transient HTTP statuses (429/502/503/504/522) carried on a
+                # response must retry with exponential backoff instead of
+                # triggering _raise_for_session_dead on a healthy session.
                 if attempt < self.max_retries and self._retryable_exception(
                     err_text, e, is_write=is_write
                 ):
@@ -492,6 +536,19 @@ class ToolCallInterceptor(BaseToolCallInterceptor):
                     await asyncio.sleep(backoff)
                     backoff *= self.backoff_multiplier
                     continue
+
+                if _SESSION_DEAD_RE.search(err_text) is not None:
+                    self._raise_for_session_dead(tool_name, e)
+
+                if self._is_auth_error(err_text):
+                    self._notify_auth_error()
+                    raise AuthenticationError(
+                        f"Kite session expired or not authenticated: {e}"
+                    ) from e
+
+                if self._is_session_dead_error(err_text, e):
+                    self._raise_for_session_dead(tool_name, e)
+
                 raise
 
             should_retry = self._process_result(
@@ -747,6 +804,9 @@ class KiteMCPClient:
             self._mcp_client = None
             self._tools_by_name = {}
             self._connected = False
+            # A torn-down session cannot be considered logged in; clear the
+            # cached auth state so is_logged_in() never returns a stale True.
+            self._reset_login_state()
 
     # --- High-level typed helper methods ---
 

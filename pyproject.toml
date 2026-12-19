@@ -72,7 +72,6 @@ ignore = [
     "SIM117",   # nested `with` blocks retained for scope clarity in tests/UI
     "UP047",    # PEP 695 generics deferred for py312 runtime compatibility
     "E402",     # module-level imports after st.set_page_config in streamlit entrypoints
-    "E501",     # line length enforced by black/ruff format instead
 ]
 
 [tool.ruff.format]

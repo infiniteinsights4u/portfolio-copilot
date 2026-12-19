@@ -37,7 +37,7 @@ import pandas as pd
 import structlog
 
 from src.broker.gtt_executor import GTTExecutor, GTTOrderPayload
-from src.broker.kite_mcp_client import KiteBrokerError, KiteMCPClient
+from src.broker.kite_mcp_client import KiteMCPClient
 from src.config.settings import Settings, get_settings
 from src.data.bhavcopy import BhavcopyDateMismatchError, normalize_date
 from src.risk.risk_guard import (
@@ -241,27 +241,42 @@ async def run_post_cas_reconciliation_job(
     elif kite_client is not None:
         try:
             res = await kite_client.get_gtts()
-            if isinstance(res, list):
-                active_gtts = res
-        except KiteBrokerError as e:
-            # FAIL-CLOSED: a broker error is NOT an empty book. Reconciliation
-            # cannot proceed — alert instead of silently skipping Stage-1 fills
-            # and Part B unfilled-SL detection.
-            logger.error("post_cas_fetch_gtts_broker_error", error=str(e))
+        except Exception as e:
+            # FAIL-CLOSED: ANY broker failure (KiteBrokerError,
+            # KiteMCPSessionError, AuthenticationError, or an unexpected
+            # error) is NOT an empty book. Reconciliation cannot proceed —
+            # alert ONE CRITICAL notice and abort the job instead of running
+            # Stage-1 fills / unfilled-SL detection against a false-empty GTT
+            # book (the exact failure mode these exceptions were added to
+            # prevent). Nothing downstream depends on a fetched book alone,
+            # so an early, fully-skipped return is the safest outcome.
+            logger.error("post_cas_fetch_gtts_failed", error=str(e))
             details["gtt_fetch_failed"] = True
             m = await alerts.dispatch(
                 title="CRITICAL: Post-CAS GTT fetch failed — reconciliation skipped",
                 message=(
                     f"Could not fetch active GTTs from broker ({e}). "
-                    "Stage-1 fill reconciliation and unfilled-SL detection were NOT performed. "
-                    "Manual reconciliation required."
+                    "Stage-1 fill reconciliation, unfilled-SL detection and trailing "
+                    "stop ratcheting were NOT performed. Manual reconciliation required."
                 ),
                 severity=AlertSeverity.CRITICAL,
                 metadata={"error": str(e)},
             )
             dispatched.append(m)
-        except Exception as e:
-            logger.error("post_cas_fetch_gtts_failed", error=str(e))
+            return JobExecutionResult(
+                job_name="post_cas_reconciliation_job",
+                success=False,
+                timestamp=iso_now,
+                summary=(
+                    "Post-CAS Reconciliation SKIPPED: active GTTs could not be fetched "
+                    "from the broker; no reconciliation ran against a false-empty GTT book. "
+                    "Manual intervention required."
+                ),
+                details=details,
+                alerts_dispatched=dispatched,
+            )
+        if isinstance(res, list):
+            active_gtts = res
 
     gtt_by_id = {g.get("id") or g.get("trigger_id"): g for g in active_gtts if g.get("id") or g.get("trigger_id")}
 

@@ -727,42 +727,53 @@ async def async_main(args: argparse.Namespace) -> None:
         "clear": handle_clear,
     }
 
-    async with KiteClient() as client:
-        assistant = PortfolioAssistant(client)
+    try:
+        async with KiteClient() as client:
+            assistant = PortfolioAssistant(client)
 
-        # Check login status at startup
-        await check_login_status(client)
+            # Check login status at startup
+            await check_login_status(client)
 
-        while True:
-            try:
-                loop = asyncio.get_running_loop()
-                user_input = await loop.run_in_executor(
-                    None, lambda: Prompt.ask("[bold blue]You[/bold blue]")
-                )
-                cmd = user_input.lower().strip()
+            while True:
+                try:
+                    loop = asyncio.get_running_loop()
+                    user_input = await loop.run_in_executor(
+                        None, lambda: Prompt.ask("[bold blue]You[/bold blue]")
+                    )
+                    cmd = user_input.lower().strip()
 
-                if cmd in ["exit", "quit", "q"]:
-                    console.print("[yellow]Goodbye![/yellow]")
+                    if cmd in ["exit", "quit", "q"]:
+                        console.print("[yellow]Goodbye![/yellow]")
+                        break
+
+                    if cmd == "help":
+                        show_help()
+                        continue
+
+                    if not cmd:
+                        continue
+
+                    handler = commands.get(cmd)
+                    if handler:
+                        await handler(client, assistant)
+                        continue
+
+                    # Natural language chat with Claude or agents
+                    await handle_chat(user_input, assistant, client)
+
+                except KeyboardInterrupt:
+                    console.print("\n[yellow]Goodbye![/yellow]")
                     break
+    finally:
+        # CLI exit: close the process-wide ScreenerAdapter singleton so its
+        # httpx session and SQLite ledger are released. Kept open during the
+        # session so repeat `fundamentals` queries reuse the warm adapter.
+        from src.agents.workflows.fundamental_analysis import close_screener_adapter
 
-                if cmd == "help":
-                    show_help()
-                    continue
-
-                if not cmd:
-                    continue
-
-                handler = commands.get(cmd)
-                if handler:
-                    await handler(client, assistant)
-                    continue
-
-                # Natural language chat with Claude or agents
-                await handle_chat(user_input, assistant, client)
-
-            except KeyboardInterrupt:
-                console.print("\n[yellow]Goodbye![/yellow]")
-                break
+        try:
+            await close_screener_adapter()
+        except Exception as exc:  # UI boundary: never crash on teardown I/O errors
+            console.print(f"[yellow]Warning: screener adapter cleanup failed: {exc}[/yellow]")
 
 
 def main() -> None:

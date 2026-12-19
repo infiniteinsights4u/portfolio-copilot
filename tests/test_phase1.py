@@ -619,7 +619,9 @@ class TestKiteMCPClientHardening:
             gtts = await client.get_gtts()
             assert gtts == [{"id": 321}]
             assert read_attempts == 2
-            assert client._logged_in is True
+            # _teardown_session clears cached auth state along with _connected,
+            # so is_logged_in() must not report a stale True after a session death.
+            assert client._logged_in is False
 
             # Write tool: MCP session expired (isError=True) -> KiteMCPSessionError, never replayed
             with pytest.raises(KiteMCPSessionError, match="MCP session expired"):

@@ -70,7 +70,10 @@ class JobScheduler:
             ledger=self.ledger,
             settings=self.settings,
         )
-        self.risk_guard = risk_guard or RiskGuard()
+        # Wire the scheduler ledger into RiskGuard so pending-GTT cash,
+        # single-stock and sector-commit caps read the live database
+        # (previously RiskGuard() had no ledger and all fallbacks no-opped).
+        self.risk_guard = risk_guard or RiskGuard(ledger=self.ledger)
         self.dip_scanner = dip_scanner or self.settings.build_dip_scanner()
         self.alerts = alert_dispatcher or AlertDispatcher(self.settings)
 

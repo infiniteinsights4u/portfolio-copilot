@@ -24,6 +24,7 @@ import pandas as pd
 import pytest
 
 from src.broker.gtt_executor import GTTExecutor
+from src.broker.kite_mcp_client import AuthenticationError, KiteBrokerError, KiteMCPSessionError
 from src.config.settings import Settings
 from src.data.bhavcopy import BhavcopyDateMismatchError
 from src.scheduler.alerts import AlertDispatcher, AlertSeverity
@@ -385,6 +386,69 @@ class TestPostCASReconciliationJob:
         assert res.details["trailing_stops_ratcheted"] == 0
         pos = db.get_open_positions()[0]
         assert pos["current_stop_loss"] == 3700.0  # Unchanged!
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            KiteBrokerError("get_gtts", "broker reported deterministic error"),
+            KiteMCPSessionError("MCP session appears dead while calling 'get_gtts'"),
+            AuthenticationError("OAuth session expired"),
+            RuntimeError("unexpected transport failure"),
+        ],
+        ids=["kite_broker_error", "kite_mcp_session_error", "authentication_error", "unexpected"],
+    )
+    async def test_get_gtts_failure_fails_closed_and_skips_reconciliation(self, tmp_path: Path, exc: Exception):
+        """Any get_gtts failure must set gtt_fetch_failed, alert CRITICAL once,
+        and skip reconciliation entirely — never compare against a false-empty book."""
+        db = SQLiteLedger(tmp_path / "copilot.db")
+        settings = Settings(dry_run=True)
+        dispatcher = AlertDispatcher(settings=settings)
+        executor = GTTExecutor(ledger=db, settings=settings)
+
+        # Pending buy commit that a false-empty book would silently ignore
+        db.commit_pending_buy_cash(tradingsymbol="INFY", allocated_cash=50000.0, trigger_id=71234567)
+        # Armed position with SL below CMP that unfilled-SL detection must not run against
+        db.record_position(
+            tradingsymbol="RELIANCE",
+            entry_price=2500.0,
+            quantity=20,
+            current_stop_loss=2400.0,
+            target_price=2750.0,
+            stage="STAGE_2_ARMED",
+        )
+
+        mock_kite = MagicMock()
+        mock_kite.get_gtts = AsyncMock(side_effect=exc)
+
+        # Should not raise and should not place any orders
+        res = await run_post_cas_reconciliation_job(
+            ledger=db,
+            kite_client=mock_kite,
+            gtt_executor=executor,
+            settings=settings,
+            alert_dispatcher=dispatcher,
+            market_quotes={"RELIANCE": {"close": 2300.0, "high": 2520.0, "atr": 40.0}},
+        )
+
+        assert isinstance(res.details.get("gtt_fetch_failed"), bool)
+        assert res.details["gtt_fetch_failed"] is True
+        assert res.success is False
+        assert res.details["stage1_fills_handled"] == 0
+        assert res.details["critical_unfilled_sl_alerts"] == 0
+        assert res.details["trailing_stops_ratcheted"] == 0
+
+        # Exactly ONE CRITICAL alert: reconciliation skipped
+        crit_alerts = [a for a in res.alerts_dispatched if a.severity == AlertSeverity.CRITICAL]
+        assert len(crit_alerts) == 1
+        assert "reconciliation skipped" in crit_alerts[0].title.lower()
+
+        # No downstream reconciliation ran: pending commit untouched, no new position/OCO
+        assert len(db.get_pending_buy_commits()) == 1
+        assert [p["tradingsymbol"] for p in db.get_open_positions()] == ["RELIANCE"]
+        assert db.get_gtt_audit_history("INFY") == []
+
+        mock_kite.get_gtts.assert_awaited_once()
 
 
 # ── 4. 18:15 PM EOD Bhavcopy Dip Scan Tests ──────────────────────────────────
