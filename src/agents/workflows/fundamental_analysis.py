@@ -2,6 +2,7 @@
 
 import operator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -13,7 +14,9 @@ from src.agents.tools.news_tools import (
     search_stock_news,
 )
 from src.agents.tools.symbol_tools import extract_symbol
-from src.data.providers.screener_adapter import ScreenerAdapter
+from src.config.settings import get_settings
+from src.data.providers.base import FundamentalDataProvider
+from src.data.providers.screener_adapter import ScreenerAdapter, ScreenerRateLimitError
 from src.data.scrapers.screener import FundamentalData
 from src.mcp.kite_client import KiteClient
 from src.storage.ledger import SQLiteLedger
@@ -330,18 +333,33 @@ async def extract_symbol_node(state: FundamentalAnalysisState) -> dict[str, Any]
 
 
 _screener_adapter: ScreenerAdapter | None = None
+_screener_adapter_db_path: Path | None = None
 
 
-def get_screener_adapter() -> ScreenerAdapter:
+def get_screener_adapter(db_path: str | Path | None = None) -> ScreenerAdapter:
     """Get or create singleton ScreenerAdapter with SQLite quarterly caching."""
-    global _screener_adapter
-    if _screener_adapter is None:
-        _screener_adapter = ScreenerAdapter(ledger=SQLiteLedger())
+    global _screener_adapter, _screener_adapter_db_path
+    target_db = Path(db_path) if db_path is not None else get_settings().db_path
+    if _screener_adapter is None or _screener_adapter_db_path != target_db:
+        _screener_adapter = ScreenerAdapter(ledger=SQLiteLedger(target_db))
+        _screener_adapter_db_path = target_db
     return _screener_adapter
 
 
-async def fetch_fundamentals_node(state: FundamentalAnalysisState) -> dict[str, Any]:
-    """Node: Fetch fundamental data using cached ScreenerAdapter."""
+async def close_screener_adapter() -> None:
+    """Close and reset the cached ScreenerAdapter if initialized."""
+    global _screener_adapter, _screener_adapter_db_path
+    if _screener_adapter is not None:
+        await _screener_adapter.close()
+        _screener_adapter = None
+        _screener_adapter_db_path = None
+
+
+async def fetch_fundamentals_node(
+    state: FundamentalAnalysisState,
+    config: RunnableConfig | None = None,
+) -> dict[str, Any]:
+    """Node: Fetch fundamental data using cached ScreenerAdapter or injected provider."""
     symbol = state.get("symbol")
 
     if not symbol or state.get("error"):
@@ -349,8 +367,23 @@ async def fetch_fundamentals_node(state: FundamentalAnalysisState) -> dict[str, 
             "steps_completed": ["fetch_fundamentals"],
         }
 
-    adapter = get_screener_adapter()
-    fundamentals = await adapter.get_fundamentals(symbol)
+    configurable = (config or {}).get("configurable", {})
+    injected_provider: FundamentalDataProvider | None = configurable.get("fundamental_provider")
+
+    try:
+        if injected_provider is not None:
+            fundamentals = await injected_provider.get_fundamentals(symbol)
+        else:
+            adapter = get_screener_adapter(db_path=configurable.get("db_path"))
+            try:
+                fundamentals = await adapter.get_fundamentals(symbol)
+            finally:
+                await adapter.close()
+    except ScreenerRateLimitError as exc:
+        fundamentals = FundamentalData(symbol=symbol.upper(), error=str(exc))
+    except Exception as exc:
+        fundamentals = FundamentalData(symbol=symbol.upper(), error=str(exc))
+
     score = analyze_fundamentals(fundamentals) if not fundamentals.error else FundamentalScore()
 
     return {
@@ -360,13 +393,22 @@ async def fetch_fundamentals_node(state: FundamentalAnalysisState) -> dict[str, 
     }
 
 
-async def check_holdings_node(state: FundamentalAnalysisState, config: RunnableConfig) -> dict[str, Any]:
+async def check_holdings_node(
+    state: FundamentalAnalysisState,
+    config: RunnableConfig | None = None,
+) -> dict[str, Any]:
     """Node: Check if user holds this stock."""
-    client: KiteClient = config["configurable"]["kite_client"]
+    client: KiteClient | None = (config or {}).get("configurable", {}).get("kite_client")
     symbol = state.get("symbol", "").upper()
 
     if state.get("error"):
         return {
+            "steps_completed": ["check_holdings"],
+        }
+
+    if client is None:
+        return {
+            "in_portfolio": False,
             "steps_completed": ["check_holdings"],
         }
 
@@ -539,8 +581,13 @@ def create_fundamental_analysis_graph() -> StateGraph:
 class FundamentalAnalysisAgent:
     """Agent for fundamental stock analysis with news integration."""
 
-    def __init__(self, kite_client: KiteClient):
+    def __init__(
+        self,
+        kite_client: KiteClient | None = None,
+        fundamental_provider: FundamentalDataProvider | None = None,
+    ):
         self._client = kite_client
+        self._fundamental_provider = fundamental_provider
         self._graph = create_fundamental_analysis_graph()
 
     async def analyze(self, query: str, symbol: str | None = None) -> str:
@@ -569,7 +616,13 @@ class FundamentalAnalysisAgent:
             "steps_completed": [],
         }
 
-        config = {"configurable": {"kite_client": self._client}}
+        configurable: dict[str, Any] = {}
+        if self._client is not None:
+            configurable["kite_client"] = self._client
+        if self._fundamental_provider is not None:
+            configurable["fundamental_provider"] = self._fundamental_provider
+
+        config = {"configurable": configurable}
 
         final_state = await self._graph.ainvoke(initial_state, config)
 
@@ -580,6 +633,7 @@ async def run_fundamental_analysis(
     kite_client: KiteClient,
     query: str,
     symbol: str | None = None,
+    fundamental_provider: FundamentalDataProvider | None = None,
 ) -> dict[str, Any]:
     """Convenience function to run fundamental analysis.
 
@@ -587,11 +641,12 @@ async def run_fundamental_analysis(
         kite_client: KiteClient instance
         query: User query
         symbol: Optional explicit symbol
+        fundamental_provider: Optional FundamentalDataProvider override
 
     Returns:
         Dict with response and metadata
     """
-    agent = FundamentalAnalysisAgent(kite_client)
+    agent = FundamentalAnalysisAgent(kite_client, fundamental_provider=fundamental_provider)
     response = await agent.analyze(query, symbol)
     return {
         "response": response,

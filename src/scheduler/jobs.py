@@ -29,7 +29,7 @@ Schedules (Indian Standard Time):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -600,7 +600,7 @@ async def run_weekly_digest_job(
 
     # 2. GTT Audit Log Summary (past 7 days)
     audit_history = db.get_gtt_audit_history()
-    seven_days_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    seven_days_ago = (datetime.now(UTC) - timedelta(days=7)).isoformat()
     recent_audits = [a for a in audit_history if a.get("timestamp", "") >= seven_days_ago]
     fills_count = sum(1 for a in recent_audits if "BUY" in a.get("action", ""))
     exits_count = sum(1 for a in recent_audits if "SELL" in a.get("action", ""))

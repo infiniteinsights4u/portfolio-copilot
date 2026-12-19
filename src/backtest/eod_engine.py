@@ -7,10 +7,11 @@ Indian equity delivery transaction costs (STT, GST, DP, Stamp Duty, Slippage).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-import math
-from typing import Any, Callable
+from typing import Any
 
 import pandas as pd
 import structlog
@@ -517,8 +518,7 @@ class EODBacktestEngine:
                     atr_p = pos.atr_at_entry
 
                 # Update highest price seen for Chandelier trailing
-                if high_p > pos.highest_price:
-                    pos.highest_price = high_p
+                pos.highest_price = max(pos.highest_price, high_p)
 
                 # Check exit conditions:
                 # A. Stop-Loss exit (hit low <= stop_loss)
@@ -607,8 +607,7 @@ class EODBacktestEngine:
                         chandelier_stop = pos.highest_price - (cfg.chandelier_atr_multiplier * atr_p)
                         aligned_trail = round_to_tick(chandelier_stop, tick)
                         # Ratchet: only move stop loss UP, never down
-                        if aligned_trail > pos.current_stop_loss:
-                            pos.current_stop_loss = aligned_trail
+                        pos.current_stop_loss = max(pos.current_stop_loss, aligned_trail)
 
             # 2. Check new entries on scrips that are not already held
             if len(open_positions) < cfg.max_open_positions:

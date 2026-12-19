@@ -23,16 +23,16 @@ from src.agents.workflows.watchlist_suggestion import (
 )
 
 __all__ = [
-    "AgentOrchestrator",
     "AGENT_TRIGGERS",
+    "AgentOrchestrator",
     "FundamentalAnalysisAgent",
-    "run_fundamental_analysis",
-    "PortfolioAnalysisAgent",
-    "run_portfolio_analysis",
-    "StockResearchAgent",
-    "run_stock_research",
     "MarketContextAgent",
-    "run_market_context",
+    "PortfolioAnalysisAgent",
+    "StockResearchAgent",
     "WatchlistAgent",
+    "run_fundamental_analysis",
+    "run_market_context",
+    "run_portfolio_analysis",
+    "run_stock_research",
     "run_watchlist_suggestion",
 ]

@@ -38,7 +38,6 @@ from src.scheduler.scheduler import JobScheduler, compute_next_run
 from src.storage.ledger import SQLiteLedger
 from src.technicals.dip_scanner import TechnicalDipScanner
 
-
 # ── 1. Alert Dispatcher Tests ────────────────────────────────────────────────
 
 

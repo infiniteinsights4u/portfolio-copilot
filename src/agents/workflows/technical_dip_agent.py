@@ -11,6 +11,7 @@ Evaluates candidates using clean-room indicators:
 
 from __future__ import annotations
 
+import inspect
 import operator
 from typing import Annotated, Any, TypedDict
 
@@ -60,8 +61,10 @@ async def extract_symbol_node(
             symbol = extracted
 
     if not symbol:
+        err_msg = "No stock symbol provided or detected for technical scan."
         return {
-            "error": "No stock symbol provided or detected for technical scan.",
+            "error": err_msg,
+            "reasons": [err_msg],
             "steps_completed": ["extract_symbol"],
         }
 
@@ -79,21 +82,33 @@ async def evaluate_technical_dip_node(
     """Node: Compute indicators and scan for valid CNC dip setups."""
     symbol = state.get("symbol", "").upper()
     df: pd.DataFrame | None = state.get("historical_bars")
+    configurable = (config or {}).get("configurable", {})
 
-    # If df not in state, check if provided in config configurable
+    # If df not in state, check configurable bars or historical_bars_provider
     if df is None or (isinstance(df, pd.DataFrame) and df.empty):
-        configurable = config.get("configurable", {})
         df = configurable.get("historical_bars")
+
+    if df is None or (isinstance(df, pd.DataFrame) and df.empty):
+        provider = configurable.get("historical_bars_provider")
+        if isinstance(provider, dict):
+            df = provider.get(symbol)
+        elif callable(provider):
+            provided = provider(symbol)
+            if inspect.isawaitable(provided):
+                provided = await provided
+            df = provided
 
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         logger.warning("technical_scan_missing_bars", symbol=symbol)
+        err_msg = f"No historical price bars available for symbol {symbol}"
         return {
-            "error": f"No historical price bars available for symbol {symbol}",
+            "error": err_msg,
+            "reasons": [err_msg],
             "is_valid_dip": False,
             "steps_completed": ["evaluate_technical_dip"],
         }
 
-    scanner = TechnicalDipScanner()
+    scanner = configurable.get("dip_scanner") or TechnicalDipScanner()
     result = scanner.evaluate(df, symbol=symbol)
 
     return {

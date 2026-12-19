@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -266,18 +267,33 @@ def _write_cache(data: dict[str, str]) -> None:
         log.debug("cache_write_failed", exc_info=True)
 
 
-def _fetch_nse_equity_list() -> dict[str, str]:
+def _is_offline_or_test_env() -> bool:
+    """Return True when running in pytest or explicit offline/no-fetch mode."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    for var in ("OFFLINE_MODE", "DISABLE_NSE_SYMBOL_FETCH"):
+        if os.environ.get(var, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _fetch_nse_equity_list(force_network: bool = False) -> dict[str, str]:
     """Fetch full NSE equity list CSV and return {SYMBOL: company_name}."""
+    if os.environ.get("OFFLINE_MODE", "").strip().lower() in ("1", "true", "yes", "on"):
+        log.debug("nse_fetch_skipped_offline")
+        return {}
+    if not force_network and _is_offline_or_test_env():
+        log.debug("nse_fetch_skipped_offline")
+        return {}
+
     try:
-        client = httpx.Client(
-            timeout=15.0,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            },
-        )
-        resp = client.get(_NSE_EQUITY_URL)
-        resp.raise_for_status()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        }
+        with httpx.Client(timeout=15.0, headers=headers) as client:
+            resp = client.get(_NSE_EQUITY_URL)
+            resp.raise_for_status()
 
         reader = csv.DictReader(io.StringIO(resp.text))
         result: dict[str, str] = {}

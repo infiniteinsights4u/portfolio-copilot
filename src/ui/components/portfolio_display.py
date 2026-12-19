@@ -155,7 +155,7 @@ def render_holdings_table(kite_client: KiteClient) -> None:
         }
 
         # Filter to available columns
-        available_cols = [c for c in display_cols.keys() if c in df.columns]
+        available_cols = [c for c in display_cols if c in df.columns]
         df_display = df[available_cols].copy()
         df_display.columns = [display_cols[c] for c in available_cols]
 

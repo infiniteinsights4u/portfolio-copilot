@@ -13,10 +13,10 @@ Verifies:
 
 from __future__ import annotations
 
+import urllib.error
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-import urllib.error
 
 import numpy as np
 import pandas as pd
@@ -37,7 +37,6 @@ from src.backtest.eod_engine import (
     EODBacktestEngine,
     TransactionCostModel,
 )
-
 
 # ── Fixtures & Helper Generators ─────────────────────────────────────────────
 

@@ -11,10 +11,10 @@ Handles:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import random
 import re
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -381,7 +381,7 @@ class GTTExecutor:
             reason=reason,
         )
 
-        details = {"reason": reason, "deleted_at": datetime.now(timezone.utc).isoformat()}
+        details = {"reason": reason, "deleted_at": datetime.now(UTC).isoformat()}
 
         if is_dry_run:
             self.trade_logger.log_event(

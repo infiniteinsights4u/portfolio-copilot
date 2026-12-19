@@ -9,6 +9,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
 from src.agents.tools.symbol_tools import extract_symbol
+from src.data.providers.base import CorporateEventsProvider
 from src.data.providers.bse_adapter import BSEEventsAdapter
 
 log = structlog.get_logger()
@@ -101,7 +102,7 @@ async def resolve_portfolio_node(state: StockEventsState, config: RunnableConfig
             "steps_completed": ["resolve_portfolio"],
         }
     except Exception as e:
-        log.error("holdings_fetch_error", exc_info=True)
+        log.exception("holdings_fetch_error")
         return {
             "error": f"Failed to fetch portfolio holdings: {e}",
             "steps_completed": ["resolve_portfolio"],
@@ -125,11 +126,17 @@ async def fetch_events_node(state: StockEventsState, config: RunnableConfig) -> 
     is_multi = len(symbols) > 1
     per_stock_limit = 5 if is_multi else 20
 
-    adapter = BSEEventsAdapter()
+    configurable = (config or {}).get("configurable", {})
+    injected_provider: CorporateEventsProvider | None = configurable.get("events_provider")
+    provider: CorporateEventsProvider = (
+        injected_provider if injected_provider is not None else BSEEventsAdapter()
+    )
+    owns_provider = injected_provider is None
+
     try:
         all_events: list[dict] = []
         for sym in symbols:
-            raw_events = await adapter.get_corporate_events(sym, days_back=30)
+            raw_events = await provider.get_corporate_events(sym)
             for e in raw_events[:per_stock_limit]:
                 date_str = e.get("date", "N/A")
                 if hasattr(date_str, "strftime"):
@@ -137,9 +144,11 @@ async def fetch_events_node(state: StockEventsState, config: RunnableConfig) -> 
                 all_events.append({
                     "title": e.get("title", ""),
                     "category": e.get("category", ""),
+                    "description": e.get("description", ""),
                     "date": str(date_str) if date_str else "N/A",
                     "url": e.get("url", ""),
                     "symbol": e.get("symbol", sym),
+                    "dividend_amount": e.get("dividend_amount"),
                 })
 
         if not all_events:
@@ -156,14 +165,15 @@ async def fetch_events_node(state: StockEventsState, config: RunnableConfig) -> 
         all_events.sort(key=lambda e: e.get("date", ""), reverse=True)
         return {"events": all_events, "steps_completed": ["fetch_events"]}
     except Exception as e:
-        log.error("events_fetch_error", exc_info=True)
+        log.exception("events_fetch_error")
         return {
             "events": [],
             "error": f"Failed to fetch events: {e}",
             "steps_completed": ["fetch_events"],
         }
     finally:
-        await scraper.close()
+        if owns_provider and hasattr(provider, "close"):
+            await provider.close()
 
 
 async def format_output_node(state: StockEventsState, config: RunnableConfig) -> dict[str, Any]:
@@ -182,7 +192,7 @@ async def format_output_node(state: StockEventsState, config: RunnableConfig) ->
     header = "Corporate Events for Portfolio" if is_portfolio else f"Corporate Events for {symbol}"
     lines = [f"**{header}** ({len(events)} found)\n"]
     for i, e in enumerate(events, 1):
-        cat = e["category"].replace("_", " ").title()
+        cat = (e.get("category") or "other").replace("_", " ").title()
         sym_prefix = f"[{e['symbol']}] " if is_portfolio else ""
         lines.append(f"{i}. {sym_prefix}[{cat}] {e['title']} ({e['date']})")
 
@@ -237,15 +247,22 @@ def create_stock_events_graph() -> StateGraph:
 class StockEventsAgent:
     """High-level interface for Stock Events workflow."""
 
-    def __init__(self, kite_client: Any = None):
+    def __init__(
+        self,
+        kite_client: Any = None,
+        events_provider: CorporateEventsProvider | None = None,
+    ):
         self._client = kite_client
+        self._events_provider = events_provider
         self._graph = create_stock_events_graph()
 
     def _config(self) -> dict:
-        cfg: dict[str, Any] = {}
-        if self._client:
-            cfg["configurable"] = {"kite_client": self._client}
-        return cfg
+        configurable: dict[str, Any] = {}
+        if self._client is not None:
+            configurable["kite_client"] = self._client
+        if self._events_provider is not None:
+            configurable["events_provider"] = self._events_provider
+        return {"configurable": configurable} if configurable else {}
 
     async def get_events(
         self, query: str, symbol: str | None = None

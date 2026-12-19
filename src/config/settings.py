@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
-from dotenv import dotenv_values, find_dotenv
 import structlog
+from dotenv import dotenv_values, find_dotenv
 
 logger = structlog.get_logger(__name__)
 
@@ -172,13 +173,30 @@ def load_settings(
     return settings
 
 
-# Global cached settings instance
+# Global cached settings instance and persisted CLI overrides
 _SETTINGS_INSTANCE: Settings | None = None
+_CLI_OVERRIDES: dict[str, Any] = {}
 
 
-def get_settings(force_reload: bool = False, **cli_overrides: Any) -> Settings:
-    """Retrieve global cached settings or reload with fresh overrides."""
+def reset_settings() -> None:
+    """Clear cached settings and persisted CLI overrides (useful for tests)."""
     global _SETTINGS_INSTANCE
-    if _SETTINGS_INSTANCE is None or force_reload or cli_overrides:
-        _SETTINGS_INSTANCE = load_settings(cli_overrides=cli_overrides)
+    _CLI_OVERRIDES.clear()
+    _SETTINGS_INSTANCE = None
+
+
+def get_settings(
+    force_reload: bool = False,
+    reset_cli_overrides: bool = False,
+    **cli_overrides: Any,
+) -> Settings:
+    """Retrieve global cached settings or reload while preserving CLI overrides."""
+    global _SETTINGS_INSTANCE
+    if reset_cli_overrides:
+        _CLI_OVERRIDES.clear()
+    cleaned = {k: v for k, v in cli_overrides.items() if v is not None}
+    if cleaned:
+        _CLI_OVERRIDES.update(cleaned)
+    if _SETTINGS_INSTANCE is None or force_reload or cleaned or reset_cli_overrides:
+        _SETTINGS_INSTANCE = load_settings(cli_overrides=_CLI_OVERRIDES)
     return _SETTINGS_INSTANCE

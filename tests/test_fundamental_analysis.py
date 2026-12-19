@@ -1,11 +1,36 @@
 """Tests for fundamental analysis agent."""
 
+from unittest.mock import AsyncMock
+
+import pytest
+
 from src.agents.tools.symbol_tools import extract_symbol
 from src.agents.workflows.fundamental_analysis import (
     FundamentalScore,
     analyze_fundamentals,
+    close_screener_adapter,
+    fetch_fundamentals_node,
+    get_screener_adapter,
+)
+from src.config.settings import get_settings
+from src.data.providers.base import FundamentalDataProvider
+from src.data.providers.screener_adapter import (
+    STALE_SCHEMA_ERROR,
+    ScreenerRateLimitError,
 )
 from src.data.scrapers.screener import FundamentalData
+
+
+@pytest.fixture(autouse=True)
+def _offline_symbol_tools(monkeypatch, tmp_path):
+    """Ensure symbol_tools never hits NSE HTTP or writes repo data/ during tests."""
+    import src.agents.tools.symbol_tools as st
+
+    monkeypatch.setattr(st, "_fetch_nse_equity_list", dict)
+    monkeypatch.setattr(st, "_CACHE_FILE", tmp_path / "nse_symbols.json")
+    monkeypatch.setattr(st, "_nse_loaded", False)
+    st._nse_symbols.clear()
+    st._nse_name_to_symbol.clear()
 
 
 class TestFundamentalScore:
@@ -220,3 +245,45 @@ class TestScoreNotes:
         data = FundamentalData(symbol="TEST", debt_to_equity=0.2, current_ratio=3)
         score = analyze_fundamentals(data)
         assert len(score.financial_health_notes) > 0
+
+
+class TestFundamentalAnalysisWorkflow:
+    """Test settings-driven ScreenerAdapter wiring and injectable provider."""
+
+    @pytest.mark.asyncio
+    async def test_get_screener_adapter_uses_settings_db_path(self, tmp_path):
+        custom_db = tmp_path / "custom_fundamentals.db"
+        try:
+            get_settings(force_reload=True, db_path=custom_db)
+            adapter = get_screener_adapter()
+            assert adapter.ledger.db_path == custom_db
+        finally:
+            await close_screener_adapter()
+            get_settings(force_reload=True)
+
+    @pytest.mark.asyncio
+    async def test_fetch_fundamentals_node_injectable_provider_and_rate_limit(self):
+        class GoodProvider:
+            async def get_fundamentals(self, symbol: str) -> FundamentalData:
+                return FundamentalData(symbol=symbol, pe_ratio=20.0, roe=22.0, roce=24.0)
+
+        provider = GoodProvider()
+        assert isinstance(provider, FundamentalDataProvider)
+        state = {"query": "Analyze INFY", "symbol": "INFY", "error": None, "steps_completed": []}
+        out = await fetch_fundamentals_node(state, config={"configurable": {"fundamental_provider": provider}})
+        assert out["fundamentals"].pe_ratio == 20.0
+        assert out["score"].total_score > 0
+
+        # Rate-limit exception from provider degrades gracefully into fundamentals.error
+        rate_limited = AsyncMock(spec=FundamentalDataProvider)
+        rate_limited.get_fundamentals.side_effect = ScreenerRateLimitError("429 cooldown")
+        out_err = await fetch_fundamentals_node(state, config={"configurable": {"fundamental_provider": rate_limited}})
+        assert out_err["fundamentals"].error == "429 cooldown"
+        assert out_err["score"].total_score == 0
+
+        # Stale schema error also produces zero score cleanly
+        stale_provider = AsyncMock(spec=FundamentalDataProvider)
+        stale_provider.get_fundamentals.return_value = FundamentalData(symbol="INFY", error=STALE_SCHEMA_ERROR)
+        out_stale = await fetch_fundamentals_node(state, config={"configurable": {"fundamental_provider": stale_provider}})
+        assert out_stale["fundamentals"].error == STALE_SCHEMA_ERROR
+        assert out_stale["score"].total_score == 0

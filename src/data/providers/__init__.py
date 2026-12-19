@@ -5,9 +5,9 @@ from src.data.providers.bse_adapter import BSEEventsAdapter
 from src.data.providers.screener_adapter import ScreenerAdapter, ScreenerRateLimitError
 
 __all__ = [
+    "BSEEventsAdapter",
     "CorporateEventsProvider",
     "FundamentalDataProvider",
     "ScreenerAdapter",
     "ScreenerRateLimitError",
-    "BSEEventsAdapter",
 ]

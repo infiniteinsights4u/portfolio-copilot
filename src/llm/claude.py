@@ -8,8 +8,8 @@ from datetime import datetime
 from typing import Any
 
 import structlog
-from anthropic import Anthropic, AsyncAnthropic
-from dotenv import load_dotenv
+from anthropic import AsyncAnthropic
+from dotenv import dotenv_values, find_dotenv
 
 from src.core.config import get_config
 from src.core.observability import trace_llm_call, trace_tool_execution
@@ -18,8 +18,6 @@ log = structlog.get_logger()
 from src.llm.base import CompletionResponse, StreamEvent, ToolCall
 from src.llm.tools import get_all_tools
 from src.mcp.kite_client import KiteClient
-
-load_dotenv()
 
 MAX_TOKENS = 4096
 MAX_TOOL_ROUNDS = 10
@@ -85,6 +83,10 @@ Message = type("Message", (), {"role": str, "content": str})
 def _get_anthropic_client(api_key: str | None = None) -> AsyncAnthropic:
     """Get asynchronous Anthropic client instance."""
     key = api_key or os.getenv("ANTHROPIC_API_KEY")
+    if not key:
+        dotenv_path = find_dotenv(usecwd=True)
+        if dotenv_path:
+            key = dotenv_values(dotenv_path).get("ANTHROPIC_API_KEY")
     if not key:
         raise ValueError("ANTHROPIC_API_KEY not set in environment")
     return AsyncAnthropic(api_key=key)
@@ -405,6 +407,24 @@ class PortfolioAssistant:
                     "chunks_stored": stats.chunks_stored,
                     "errors": stats.errors[:3] if stats.errors else [],
                 }
+
+            elif name == "get_corporate_events":
+                from src.data.providers.bse_adapter import BSEEventsAdapter
+
+                symbol = str(args.get("symbol", "")).strip().upper()
+                if not symbol:
+                    return json.dumps({"error": "symbol is required for get_corporate_events"})
+                try:
+                    limit = int(args.get("limit", 20))
+                except (TypeError, ValueError):
+                    limit = 20
+
+                adapter = BSEEventsAdapter()
+                try:
+                    events = await adapter.get_corporate_events(symbol)
+                    result = events[:limit] if limit > 0 else events
+                finally:
+                    await adapter.close()
 
             else:
                 return json.dumps({"error": f"Unknown tool: {name}"})

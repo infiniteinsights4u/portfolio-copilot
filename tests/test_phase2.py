@@ -11,14 +11,18 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from datetime import date, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
 
+from src.agents.workflows.stock_events import StockEventsAgent
 from src.agents.workflows.technical_dip_agent import (
     TechnicalDipState,
     create_technical_dip_graph,
@@ -26,20 +30,32 @@ from src.agents.workflows.technical_dip_agent import (
 )
 from src.data.bhavcopy import (
     BhavcopyDateMismatchError,
+    BhavcopyLoader,
+    fetch_backtest_ohlcv,
     join_bhavcopy_with_udiff,
     normalize_date,
     parse_bhavcopy_csv,
     parse_udiff_bhavcopy_csv,
 )
 from src.data.instruments_cache import (
-    IST,
     DEFAULT_TICK_SIZE,
+    IST,
     InstrumentsCache,
     is_cache_fresh,
     parse_instruments_csv,
 )
+from src.data.providers.base import CorporateEventsProvider
+from src.data.providers.bse_adapter import BSEEventsAdapter
 from src.data.providers.screener_adapter import (
+    COOLDOWN_CACHE_KEY,
+    STALE_SCHEMA_ERROR,
     ScreenerAdapter,
+    ScreenerRateLimitError,
+)
+from src.data.scrapers.bse import (
+    BSEScraper,
+    CorporateEvent,
+    extract_dividend_amount,
 )
 from src.data.scrapers.screener import FundamentalData, ScreenerScraper
 from src.storage.ledger import SQLiteLedger
@@ -50,6 +66,18 @@ from src.technicals.dip_scanner import (
     calculate_wilder_atr,
     calculate_wilder_rsi,
 )
+
+
+@pytest.fixture(autouse=True)
+def _offline_symbol_tools(monkeypatch, tmp_path):
+    """Ensure symbol_tools never hits NSE HTTP or writes repo data/ during tests."""
+    import src.agents.tools.symbol_tools as st
+
+    monkeypatch.setattr(st, "_fetch_nse_equity_list", dict)
+    monkeypatch.setattr(st, "_CACHE_FILE", tmp_path / "nse_symbols.json")
+    monkeypatch.setattr(st, "_nse_loaded", False)
+    st._nse_symbols.clear()
+    st._nse_name_to_symbol.clear()
 
 
 # =====================================================================
@@ -100,6 +128,171 @@ class TestBhavcopyLoader:
         assert infy_isin == "INE009A01021"
         tcs_isin = merged.loc[merged["SYMBOL"] == "TCS", "ISIN"].iloc[0]
         assert tcs_isin == "INE467B01029"
+
+    def test_normalize_date_datetime_input(self):
+        dt = datetime(2024, 11, 21, 14, 30)
+        assert normalize_date(dt) == date(2024, 11, 21)
+        assert type(normalize_date(dt)) is date
+
+    def test_bhavcopy_full_df_date1_validation(self):
+        csv_mixed_dates = """SYMBOL, SERIES, DATE1, CLOSE_PRICE
+        INFY, EQ, 21-Nov-2024, 1868.50
+        TCS, EQ, 20-Nov-2024, 4140.00
+        """
+        with pytest.raises(BhavcopyDateMismatchError, match="Bhavcopy DATE1 mismatch"):
+            parse_bhavcopy_csv(csv_mixed_dates, requested_date="2024-11-21")
+
+    def test_bhavcopy_series_eq_filter(self):
+        csv_multi_series = """SYMBOL, SERIES, DATE1, CLOSE_PRICE
+        INFY, EQ, 21-Nov-2024, 1868.50
+        BOND1, N1, 21-Nov-2024, 1000.00
+        SMESTOCK, SM, 21-Nov-2024, 120.00
+        """
+        df_eq = parse_bhavcopy_csv(csv_multi_series, requested_date="2024-11-21")
+        assert list(df_eq["SYMBOL"]) == ["INFY"]
+
+        df_all = parse_bhavcopy_csv(csv_multi_series, requested_date="2024-11-21", series=None)
+        assert len(df_all) == 3
+
+    def test_bhavcopy_rejects_html_waf_response(self):
+        html_body = "<!DOCTYPE html><html><body>WAF Blocked</body></html>"
+        with pytest.raises(ValueError, match="HTML/WAF"):
+            parse_bhavcopy_csv(html_body, requested_date="2024-11-21")
+
+    def test_udiff_traddt_validation_and_empty_join_guard(self):
+        udiff_ok = """TradDt, TckrSymb, SctySrs, ISIN
+        2024-11-21, INFY, EQ, INE009A01021
+        """
+        parsed = parse_udiff_bhavcopy_csv(udiff_ok, requested_date="2024-11-21")
+        assert len(parsed) == 1
+
+        udiff_stale = """TradDt, TckrSymb, SctySrs, ISIN
+        2024-11-20, INFY, EQ, INE009A01021
+        """
+        with pytest.raises(BhavcopyDateMismatchError, match="UDiFF TradDt mismatch"):
+            parse_udiff_bhavcopy_csv(udiff_stale, requested_date="2024-11-21")
+
+        bhav_df = parse_bhavcopy_csv(self.SAMPLE_BHAVDATA, requested_date="2024-11-21")
+        merged_empty = join_bhavcopy_with_udiff(bhav_df, pd.DataFrame())
+        assert "ISIN" in merged_empty.columns
+        assert len(merged_empty) == 2
+
+    @pytest.mark.asyncio
+    async def test_fetch_udiff_zip_and_html_guard(self, tmp_path):
+        loader = BhavcopyLoader(cache_dir=tmp_path / "bhav")
+        udiff_csv = "TradDt,TckrSymb,SctySrs,ISIN\n2024-11-21,INFY,EQ,INE009A01021\n"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("BhavCopy_NSE_CM.csv", udiff_csv)
+        zip_bytes = buf.getvalue()
+
+        resp_404 = MagicMock(status_code=404, text="Not found", content=b"", headers={}, url="https://nsearchives.nseindia.com/x.csv")
+        resp_zip = MagicMock(
+            status_code=200,
+            text="",
+            content=zip_bytes,
+            headers={"content-type": "application/zip"},
+            url="https://nsearchives.nseindia.com/x.csv.zip",
+        )
+
+        mock_client = AsyncMock()
+        mock_client.get.side_effect = [resp_404, resp_zip]
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_client
+
+        with patch("src.data.bhavcopy.httpx.AsyncClient", return_value=mock_cm):
+            extracted = await loader.fetch_udiff_content(date(2024, 11, 21))
+        assert extracted is not None
+        assert "INE009A01021" in extracted
+
+        # HTML HTTP 200 on sec_bhavdata_full must raise RuntimeError
+        resp_html = MagicMock(
+            status_code=200,
+            text="<!doctype html><html><body>Access Denied</body></html>",
+            headers={"content-type": "text/html"},
+        )
+        mock_client2 = AsyncMock()
+        mock_client2.get.return_value = resp_html
+        mock_cm2 = AsyncMock()
+        mock_cm2.__aenter__.return_value = mock_client2
+        with patch("src.data.bhavcopy.httpx.AsyncClient", return_value=mock_cm2):
+            with pytest.raises(RuntimeError, match="HTML/WAF"):
+                await loader.fetch_bhavcopy_content(date(2024, 11, 21))
+
+        # HTML HTTP 200 on UDiFF returns None cleanly
+        mock_client3 = AsyncMock()
+        mock_client3.get.side_effect = [resp_html, resp_html]
+        mock_cm3 = AsyncMock()
+        mock_cm3.__aenter__.return_value = mock_client3
+        with patch("src.data.bhavcopy.httpx.AsyncClient", return_value=mock_cm3):
+            assert await loader.fetch_udiff_content(date(2024, 11, 21)) is None
+
+    def test_extract_udiff_text_rejects_zip_without_csv_entry(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("readme.txt", "Not a CSV file at all")
+        resp_non_csv_zip = MagicMock(
+            status_code=200,
+            text="",
+            content=buf.getvalue(),
+            headers={"content-type": "application/zip"},
+            url="https://nsearchives.nseindia.com/x.csv.zip",
+        )
+        assert BhavcopyLoader._extract_udiff_text(resp_non_csv_zip) is None
+
+    @pytest.mark.asyncio
+    async def test_get_eod_bhavcopy_cache_and_join(self, tmp_path):
+        loader = BhavcopyLoader(cache_dir=tmp_path / "bhav")
+        udiff_csv = "TradDt,TckrSymb,SctySrs,ISIN\n2024-11-21,INFY,EQ,INE009A01021\n2024-11-21,TCS,EQ,INE467B01029\n"
+
+        with (
+            patch.object(loader, "fetch_bhavcopy_content", new=AsyncMock(return_value=self.SAMPLE_BHAVDATA)) as m_bhav,
+            patch.object(loader, "fetch_udiff_content", new=AsyncMock(return_value=udiff_csv)) as m_udiff,
+        ):
+            df1 = await loader.get_eod_bhavcopy("2024-11-21")
+            assert len(df1) == 2
+            assert df1.loc[df1["SYMBOL"] == "INFY", "ISIN"].iloc[0] == "INE009A01021"
+            assert m_bhav.await_count == 1
+            assert m_udiff.await_count == 1
+
+            # Second call reads from parquet cache
+            df2 = await loader.get_eod_bhavcopy("2024-11-21")
+            assert len(df2) == 2
+            assert m_bhav.await_count == 1
+
+    def test_fetch_backtest_ohlcv_normalizes_index_sorts_and_drops_nan(self):
+        # Unnamed index, MultiIndex columns, unsorted dates, and NaN CLOSE row
+        idx = pd.to_datetime(["2024-11-22", "2024-11-20", "2024-11-21"])
+        cols = pd.MultiIndex.from_tuples([
+            ("Open", "INFY.NS"),
+            ("High", "INFY.NS"),
+            ("Low", "INFY.NS"),
+            ("Close", "INFY.NS"),
+            ("Volume", "INFY.NS"),
+        ])
+        raw = pd.DataFrame(
+            [
+                [1870.0, 1880.0, 1860.0, 1875.0, 1000],
+                [1850.0, 1860.0, 1840.0, np.nan, 0],
+                [1860.0, 1870.0, 1850.0, 1865.0, 900],
+            ],
+            index=idx,
+            columns=cols,
+        )
+
+        mock_yf = MagicMock()
+        mock_yf.download.return_value = raw
+        with patch.dict("sys.modules", {"yfinance": mock_yf}):
+            df = fetch_backtest_ohlcv("INFY", start_date="2024-11-01", end_date="2024-11-25")
+
+        assert "DATE" in df.columns
+        assert len(df) == 2
+        assert list(df["CLOSE"]) == [1865.0, 1875.0]
+        assert list(df["SYMBOL"]) == ["INFY", "INFY"]
+        assert df["DATE"].is_monotonic_increasing
+
+        with pytest.raises(ValueError, match="after start_date"):
+            fetch_backtest_ohlcv("INFY", start_date="2024-11-25", end_date="2024-11-20")
 
 
 # =====================================================================
@@ -156,6 +349,82 @@ class TestInstrumentsCache:
         assert cache.get_tick_size("NSE", "PENNY") == 0.01
         # Unknown stock defaults to fallback 0.05
         assert cache.get_tick_size("NSE", "UNKNOWN") == DEFAULT_TICK_SIZE
+
+    def test_cache_freshness_naive_datetime_attached_as_ist(self, tmp_path):
+        cache_file = tmp_path / "instruments.csv"
+        cache_file.write_text(self.SAMPLE_INSTRUMENTS_CSV, encoding="utf-8")
+
+        # Naive 9:00 AM treated as IST -> vs 8:45 AM IST (Fresh) and 8:15 AM IST (Stale)
+        naive_9am = datetime(2026, 11, 23, 9, 0)
+        with patch.object(Path, "stat") as mock_stat:
+            mock_stat.return_value.st_mtime = datetime(2026, 11, 23, 8, 45, tzinfo=IST).timestamp()
+            assert is_cache_fresh(cache_file, current_dt=naive_9am) is True
+            mock_stat.return_value.st_mtime = datetime(2026, 11, 23, 8, 15, tzinfo=IST).timestamp()
+            assert is_cache_fresh(cache_file, current_dt=naive_9am) is False
+
+        # Naive pre-8:30 AM IST vs yesterday 10:00 AM IST -> Fresh
+        naive_7am = datetime(2026, 11, 23, 7, 0)
+        with patch.object(Path, "stat") as mock_stat:
+            mock_stat.return_value.st_mtime = datetime(2026, 11, 22, 10, 0, tzinfo=IST).timestamp()
+            assert is_cache_fresh(cache_file, current_dt=naive_7am) is True
+
+    @pytest.mark.asyncio
+    async def test_ensure_loaded_disk_cache_refresh_and_html_guard(self, tmp_path):
+        cache = InstrumentsCache(cache_file=tmp_path / "instruments_disk.csv")
+
+        mock_resp = MagicMock(status_code=200, text=self.SAMPLE_INSTRUMENTS_CSV, headers={"content-type": "text/csv"})
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_resp
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_client
+
+        with patch("src.data.instruments_cache.httpx.AsyncClient", return_value=mock_cm):
+            await cache.ensure_loaded(force_refresh=True)
+        assert len(cache) == 4
+        assert cache.get_tick_size("NSE", "SBIN") == 0.10
+
+        # Fresh disk cache in new instance should avoid HTTP call
+        cache2 = InstrumentsCache(cache_file=tmp_path / "instruments_disk.csv")
+        with (
+            patch.object(cache2, "is_fresh", return_value=True),
+            patch("src.data.instruments_cache.httpx.AsyncClient") as mock_http_cls,
+        ):
+            await cache2.ensure_loaded()
+        mock_http_cls.assert_not_called()
+        assert cache2.get_tick_size("NSE", "PENNY") == 0.01
+
+        # Blank instrument_token should not crash
+        csv_blank_token = "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange\n,1594,INFY,INFOSYS,1870.0,,0.0,0.05,1,EQ,NSE,NSE\n"
+        parsed = parse_instruments_csv(csv_blank_token)
+        assert parsed[("NSE", "INFY")].instrument_token == 0
+
+        # HTML error response must raise RuntimeError
+        html_resp = MagicMock(status_code=200, text="<html><body>Error</body></html>", headers={"content-type": "text/html"})
+        mock_client_html = AsyncMock()
+        mock_client_html.get.return_value = html_resp
+        mock_cm_html = AsyncMock()
+        mock_cm_html.__aenter__.return_value = mock_client_html
+        with patch("src.data.instruments_cache.httpx.AsyncClient", return_value=mock_cm_html):
+            with pytest.raises(RuntimeError, match="HTML/empty"):
+                await cache.fetch_and_save()
+
+    def test_parse_instruments_csv_handles_whitespace_numeric_fields(self):
+        csv_ws = (
+            "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,tick_size,lot_size,instrument_type,segment,exchange\n"
+            "  ,5678,TCS,TCS,   ,   ,  ,   ,   ,EQ,NSE,NSE\n"
+            " 779521 ,3045,SBIN,SBI, 810.5 ,,0.0, 0.10 , 2 ,EQ,NSE,NSE\n"
+        )
+        parsed = parse_instruments_csv(csv_ws)
+        assert ("NSE", "TCS") in parsed
+        assert parsed[("NSE", "TCS")].instrument_token == 0
+        assert parsed[("NSE", "TCS")].last_price == 0.0
+        assert parsed[("NSE", "TCS")].tick_size == DEFAULT_TICK_SIZE
+        assert parsed[("NSE", "TCS")].lot_size == 1
+
+        assert ("NSE", "SBIN") in parsed
+        assert parsed[("NSE", "SBIN")].last_price == 810.5
+        assert parsed[("NSE", "SBIN")].tick_size == 0.10
+        assert parsed[("NSE", "SBIN")].lot_size == 2
 
 
 # =====================================================================
@@ -267,6 +536,139 @@ class TestScreenerAdapter:
         assert result.pe_ratio == 18.5
         assert mock_scraper.get_fundamentals.call_count == 2
 
+    @pytest.mark.asyncio
+    async def test_screener_scraper_consolidated_url_and_404_fallback(self):
+        sample_html = """
+        <html><body>
+          <h1 class="margin-0">Reliance Industries Ltd</h1>
+          <ul id="top-ratios">
+            <li class="flex flex-space-between">
+              <span class="name">Market Cap</span>
+              <span class="nowrap value">₹ <span class="number">19,50,000</span> Cr.</span>
+            </li>
+            <li class="flex flex-space-between">
+              <span class="name">Stock P/E</span>
+              <span class="nowrap value"><span class="number">28.4</span></span>
+            </li>
+            <li class="flex flex-space-between">
+              <span class="name">ROE</span>
+              <span class="nowrap value"><span class="number">11.2</span> %</span>
+            </li>
+          </ul>
+          <div id="warehouse-data">Sales growth 3Years: + 14.5 % Profit growth 3Years: - 2.5 %</div>
+        </body></html>
+        """
+        scraper = ScreenerScraper()
+        resp_ok = MagicMock(status_code=200, text=sample_html)
+        resp_ok.raise_for_status = MagicMock()
+
+        with patch.object(scraper._client, "get", new=AsyncMock(return_value=resp_ok)) as m_get:
+            data = await scraper.get_fundamentals("RELIANCE")
+        m_get.assert_awaited_once_with("https://www.screener.in/company/RELIANCE/consolidated/")
+        assert data.market_cap == 1950000.0
+        assert data.pe_ratio == 28.4
+        assert data.roe == 11.2
+        assert data.revenue_growth_3yr == 14.5
+        assert data.profit_growth_3yr == -2.5
+
+        # 404 on consolidated falls back to standalone
+        resp_404 = MagicMock(status_code=404, text="")
+        with patch.object(scraper._client, "get", new=AsyncMock(side_effect=[resp_404, resp_ok])) as m_get2:
+            data2 = await scraper.get_fundamentals("STANDALONECO")
+        assert m_get2.await_count == 2
+        assert m_get2.await_args_list[0].args[0].endswith("/STANDALONECO/consolidated/")
+        assert m_get2.await_args_list[1].args[0].endswith("/STANDALONECO/")
+        assert data2.pe_ratio == 28.4
+
+        # 429 on consolidated must NOT fall back to standalone
+        resp_429 = MagicMock(status_code=429, text="Too Many Requests")
+        with patch.object(scraper._client, "get", new=AsyncMock(return_value=resp_429)) as m_get3:
+            data3 = await scraper.get_fundamentals("RATELIM")
+        m_get3.assert_awaited_once()
+        assert data3.error and "429" in data3.error
+        await scraper.close()
+
+    def test_screener_scraper_parses_multiline_warehouse_data(self):
+        html = """
+        <html><body>
+          <h1 class="margin-0">Test Co</h1>
+          <div id="warehouse-data">
+            <div>Sales growth 3Yrs</div>
+            <div>+ 12.5 %</div>
+            <div>Profit growth 3Yrs</div>
+            <div>- 4.25 %</div>
+          </div>
+        </body></html>
+        """
+        scraper = ScreenerScraper()
+        data = scraper._parse_html(html, "TEST")
+        assert data.revenue_growth_3yr == 12.5
+        assert data.profit_growth_3yr == -4.25
+
+    @pytest.mark.asyncio
+    async def test_screener_adapter_fail_closed_on_broken_html(self, ledger):
+        mock_scraper = AsyncMock(spec=ScreenerScraper)
+        mock_scraper.get_fundamentals.return_value = FundamentalData(symbol="BROKEN")
+
+        adapter = ScreenerAdapter(ledger=ledger, scraper=mock_scraper, min_pacing_seconds=0.01)
+        result = await adapter.get_fundamentals("BROKEN")
+
+        assert result.error == STALE_SCHEMA_ERROR
+        assert ledger.get_screener_cache("BROKEN") is None
+
+    @pytest.mark.asyncio
+    async def test_screener_adapter_persisted_multi_hour_cooldown(self, ledger):
+        # Pre-cache one symbol to confirm cache hits still work during cooldown
+        ledger.set_screener_cache("INFY", {"symbol": "INFY", "pe_ratio": 25.0}, ttl_days=60)
+
+        mock_scraper = AsyncMock(spec=ScreenerScraper)
+        mock_scraper.get_fundamentals.return_value = FundamentalData(
+            symbol="HDFCBANK", error="HTTP 429 rate limit/forbidden from Screener.in"
+        )
+
+        adapter1 = ScreenerAdapter(
+            ledger=ledger,
+            scraper=mock_scraper,
+            min_pacing_seconds=0.01,
+            initial_backoff_seconds=0.01,
+            max_retries=1,
+            cooldown_seconds=4 * 3600.0,
+        )
+        with pytest.raises(ScreenerRateLimitError):
+            await adapter1.get_fundamentals("HDFCBANK")
+
+        cooldown_record = ledger.get_screener_cache(COOLDOWN_CACHE_KEY)
+        assert cooldown_record is not None
+        assert "cooldown_until" in cooldown_record
+
+        # Fresh adapter sharing SQLite ledger must immediately block outbound calls
+        mock_scraper2 = AsyncMock(spec=ScreenerScraper)
+        adapter2 = ScreenerAdapter(ledger=ledger, scraper=mock_scraper2, min_pacing_seconds=0.01)
+        with pytest.raises(ScreenerRateLimitError, match="cooldown active"):
+            await adapter2.get_fundamentals("ICICIBANK")
+        mock_scraper2.get_fundamentals.assert_not_called()
+
+        # Cached symbol still returns from SQLite during cooldown
+        cached_infy = await adapter2.get_fundamentals("INFY")
+        assert cached_infy.pe_ratio == 25.0
+
+        # HTTPStatusError(403) directly raised by custom scraper also persists cooldown
+        req = httpx.Request("GET", "https://www.screener.in/company/SBIN/consolidated/")
+        resp_403 = httpx.Response(403, request=req)
+        mock_scraper3 = AsyncMock(spec=ScreenerScraper)
+        mock_scraper3.get_fundamentals.side_effect = httpx.HTTPStatusError("403", request=req, response=resp_403)
+        ledger2 = SQLiteLedger(db_path=Path(ledger.db_path).parent / "cooldown2.db")
+        adapter3 = ScreenerAdapter(
+            ledger=ledger2,
+            scraper=mock_scraper3,
+            min_pacing_seconds=0.01,
+            initial_backoff_seconds=0.01,
+            max_retries=1,
+        )
+        with pytest.raises(ScreenerRateLimitError, match="403"):
+            await adapter3.get_fundamentals("SBIN")
+        assert ledger2.get_screener_cache(COOLDOWN_CACHE_KEY) is not None
+
 
 # =====================================================================
 # 4. Clean-Room Technical Indicator Tests
@@ -377,6 +779,90 @@ class TestCleanRoomIndicators:
         assert res.suggested_target > res.suggested_entry
         assert res.risk_reward_ratio >= 2.0
 
+    def test_weekly_rsi_14_computed_from_dates_and_5bar_fallback(self):
+        # >= 80 daily bars -> >= 16 weekly bars -> weekly_rsi_14 populated
+        n = 90
+        dates = pd.bdate_range("2026-01-01", periods=n)
+        close = np.linspace(100.0, 130.0, n)
+        close[-5:] = [125.0, 122.0, 120.0, 121.0, 123.0]
+        df_dated = pd.DataFrame({
+            "DATE": dates,
+            "OPEN": close - 0.5,
+            "HIGH": close + 1.5,
+            "LOW": close - 1.5,
+            "CLOSE": close,
+            "VOLUME": [100000] * n,
+        })
+        scanner = TechnicalDipScanner()
+        res_dated = scanner.evaluate(df_dated, symbol="INFY")
+        assert res_dated.weekly_rsi_14 is not None
+        assert 0.0 <= res_dated.weekly_rsi_14 <= 100.0
+
+        # Integer index fallback (no DATE column)
+        df_int = df_dated.drop(columns=["DATE"]).copy()
+        res_int = scanner.evaluate(df_int, symbol="INFY")
+        assert res_int.weekly_rsi_14 is not None
+        assert 0.0 <= res_int.weekly_rsi_14 <= 100.0
+
+        # Short fixture (< 75 bars) yields weekly_rsi_14 is None
+        res_short = scanner.evaluate(df_dated.iloc[:60], symbol="INFY")
+        assert res_short.weekly_rsi_14 is None
+
+    def test_gmma_trend_rejects_downward_sloping_ema60(self):
+        scanner = TechnicalDipScanner()
+        # EMA_30 > EMA_60 transiently while EMA_60 is sloping down
+        ema30 = pd.Series([110.0, 109.0, 108.0, 107.0, 106.0])
+        ema60 = pd.Series([108.0, 107.0, 106.0, 105.0, 104.0])
+        ok, msg = scanner.check_gmma_trend({"long": pd.DataFrame({"EMA_30": ema30, "EMA_60": ema60})})
+        assert ok is False
+        assert "downward" in msg
+
+    def test_gate3_rejects_low_delivery_and_excessive_drawdown_and_nans(self):
+        # Deterministic Gate-3 passing setup (>= 60 bars)
+        n = 65
+        base = np.linspace(100.0, 145.0, n)
+        # Controlled pullback from 145 -> ~123 -> 127.5 (-11.15%) curling up at end
+        base[53:] = [142.0, 138.0, 134.0, 130.0, 127.0, 125.0, 124.0, 123.5, 123.0, 124.0, 125.5, 127.5]
+        df_ok = pd.DataFrame({
+            "OPEN": base - 0.5,
+            "HIGH": base + 1.5,
+            "LOW": base - 1.5,
+            "CLOSE": base,
+            "VOLUME": [500000] * n,
+            "DELIV_PER": [50.0] * (n - 1) + [62.0],
+        })
+        scanner = TechnicalDipScanner()
+        res_ok = scanner.evaluate(df_ok, symbol="VALIDCO")
+        assert res_ok.delivery_above_avg is True
+        assert res_ok.near_support is True
+        assert res_ok.gmma_trend_bullish is True
+        assert res_ok.rsi_pullback_curl is True
+        assert -15.0 <= res_ok.drawdown_52w_pct <= -5.0
+        assert res_ok.is_valid_dip is True
+
+        # Low delivery (42% vs 60% avg — previously bypassed by >=40% rule) must fail Gate 3
+        df_low_deliv = df_ok.copy()
+        df_low_deliv["DELIV_PER"] = [60.0] * (n - 1) + [42.0]
+        res_low_deliv = scanner.evaluate(df_low_deliv, symbol="LOWDELIV")
+        assert res_low_deliv.delivery_above_avg is False
+        assert res_low_deliv.is_valid_dip is False
+
+        # Excessive drawdown (-22%) outside default (-15.0, -5.0) must fail Gate 3
+        df_deep_dd = df_ok.copy()
+        df_deep_dd.loc[45, "HIGH"] = 170.0
+        res_deep_dd = scanner.evaluate(df_deep_dd, symbol="DEEPDD")
+        assert res_deep_dd.drawdown_52w_pct < -15.0
+        assert res_deep_dd.is_valid_dip is False
+
+        # Trailing NaN in DELIV_PER and interior NaN in CLOSE handled cleanly without NaN leakage
+        df_nan = df_ok.copy()
+        df_nan.loc[n - 1, "DELIV_PER"] = np.nan
+        df_nan.loc[20, "CLOSE"] = np.nan
+        res_nan = scanner.evaluate(df_nan, symbol="NANCO")
+        assert res_nan.delivery_above_avg is False
+        assert not np.isnan(res_nan.rsi_14)
+        assert not np.isnan(res_nan.dma_200)
+
 
 # =====================================================================
 # 5. TechnicalDipAgent LangGraph Workflow Tests
@@ -453,3 +939,211 @@ class TestTechnicalDipAgentWorkflow:
         assert final_state["dip_scan_result"] is not None
         assert "extract_symbol" in final_state["steps_completed"]
         assert "evaluate_technical_dip" in final_state["steps_completed"]
+
+    @pytest.mark.asyncio
+    async def test_missing_historical_bars_returns_error_and_reasons(self):
+        state: TechnicalDipState = {
+            "query": "Scan INFY",
+            "symbol": "INFY",
+            "historical_bars": None,
+            "dip_scan_result": None,
+            "is_valid_dip": False,
+            "proposed_entry": 0.0,
+            "proposed_stop_loss": 0.0,
+            "proposed_target": 0.0,
+            "risk_reward_ratio": 0.0,
+            "reasons": [],
+            "error": None,
+            "steps_completed": [],
+        }
+        output = await evaluate_technical_dip_node(state, config={})
+        assert output["is_valid_dip"] is False
+        assert output["error"]
+        assert output["reasons"] == [output["error"]]
+
+    @pytest.mark.asyncio
+    async def test_configurable_historical_bars_provider(self):
+        n = 50
+        base = np.linspace(200.0, 250.0, n)
+        df = pd.DataFrame({
+            "OPEN": base,
+            "HIGH": base + 1.0,
+            "LOW": base - 1.0,
+            "CLOSE": base,
+            "VOLUME": [100000] * n,
+        })
+        state: TechnicalDipState = {
+            "query": "Scan INFY",
+            "symbol": "INFY",
+            "historical_bars": None,
+            "dip_scan_result": None,
+            "is_valid_dip": False,
+            "proposed_entry": 0.0,
+            "proposed_stop_loss": 0.0,
+            "proposed_target": 0.0,
+            "risk_reward_ratio": 0.0,
+            "reasons": [],
+            "error": None,
+            "steps_completed": [],
+        }
+        output = await evaluate_technical_dip_node(
+            state,
+            config={"configurable": {"historical_bars_provider": lambda sym: df}},
+        )
+        assert output["dip_scan_result"] is not None
+        assert output["proposed_entry"] == 250.0
+
+
+# =====================================================================
+# 6. BSE Scraper, Adapter & StockEventsAgent Tests
+# =====================================================================
+
+
+class TestBSEScraperAndAdapter:
+    """Verify async BSE scrip loading, dividend extraction, and days_back filtering."""
+
+    @pytest.mark.asyncio
+    async def test_bse_scrip_code_async_fetch_and_cache(self, tmp_path):
+        cache_path = tmp_path / "bse_scrip_codes.json"
+        bse_csv = "FinInstrmId,TckrSymb\n500325,RELIANCE\n532540,TCS\n"
+        resp_html = MagicMock(status_code=200, text="<!doctype html><html>WAF</html>")
+        resp_csv = MagicMock(status_code=200, text=bse_csv)
+
+        mock_client = AsyncMock()
+        mock_client.get.side_effect = [resp_html, resp_csv]
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_client
+
+        scraper = BSEScraper(scrip_cache_path=cache_path)
+        events_json = {
+            "Table": [
+                {
+                    "NEWSSUB": "Board Meeting",
+                    "HEADLINE": "Board recommends Final Dividend of Rs. 45.00/- per equity share of face value Rs. 10/- each",
+                    "ATTACHMENTNAME": "ann.pdf",
+                    "NEWS_DT": datetime.now().strftime("%Y-%m-%dT10:00:00"),
+                }
+            ]
+        }
+        resp_ann = MagicMock(status_code=200)
+        resp_ann.raise_for_status = MagicMock()
+        resp_ann.json.return_value = events_json
+
+        with (
+            patch("src.data.scrapers.bse.httpx.AsyncClient", return_value=mock_cm),
+            patch.object(scraper._client, "get", new=AsyncMock(return_value=resp_ann)) as m_ann,
+        ):
+            events = await scraper.get_corporate_events("RELIANCE")
+
+        assert cache_path.exists()
+        assert m_ann.await_args.kwargs["params"]["strScrip"] == "500325"
+        assert len(events) == 1
+        assert events[0].category == "dividend"
+        assert events[0].dividend_amount == 45.0
+        await scraper.close()
+
+    def test_bse_dividend_amount_extraction_ignores_face_value(self):
+        assert extract_dividend_amount(
+            "Board recommends Final Dividend of Rs. 45.00/- per equity share of face value Rs. 10/- each"
+        ) == 45.0
+        assert extract_dividend_amount(
+            "Final Dividend of Rs. 45/- per equity share of face value Rs. 10/- each"
+        ) == 45.0
+        assert extract_dividend_amount(
+            "Interim Dividend @ 50% on equity shares of face value Rs. 10/- each"
+        ) is None
+        assert extract_dividend_amount(
+            "Interim Dividend (Face Value: Rs. 10/-) of ₹12.50"
+        ) == 12.5
+        assert extract_dividend_amount(
+            "Interim Dividend - Face Value - Rs. 10/- - Rs. 25/- per share"
+        ) == 25.0
+        assert extract_dividend_amount(
+            "Interim Dividend (F.V.: Re. 1/-) of Rs. 5/-"
+        ) == 5.0
+        assert extract_dividend_amount("Special Dividend ₹12.50") == 12.5
+        assert extract_dividend_amount("Board Meeting for Q2 Results") is None
+
+    @pytest.mark.asyncio
+    async def test_bse_scraper_handles_null_table(self, tmp_path):
+        cache_path = tmp_path / "bse_scrip_codes.json"
+        cache_path.write_text('{"INFY": "500209"}', encoding="utf-8")
+        scraper = BSEScraper(scrip_cache_path=cache_path)
+        resp_null = MagicMock(status_code=200)
+        resp_null.raise_for_status = MagicMock()
+        resp_null.json.return_value = {"Table": None}
+
+        with patch.object(scraper._client, "get", new=AsyncMock(return_value=resp_null)):
+            events = await scraper.get_corporate_events("INFY")
+        assert events == []
+        await scraper.close()
+
+    @pytest.mark.asyncio
+    async def test_bse_adapter_filters_by_days_back_and_keeps_future_events(self):
+        ref = date(2026, 11, 24)
+        mock_scraper = AsyncMock(spec=BSEScraper)
+        mock_scraper.get_corporate_events.return_value = [
+            CorporateEvent("Old AGM", "other", "", "", datetime(2026, 10, 1, 10, 0), "INFY"),
+            CorporateEvent("Recent Results", "earnings", "", "", datetime(2026, 11, 19, 10, 0), "INFY"),
+            CorporateEvent("Upcoming Dividend", "dividend", "Rs. 20 per share", "", datetime(2026, 11, 27, 10, 0), "INFY", dividend_amount=20.0),
+        ]
+
+        adapter = BSEEventsAdapter(scraper=mock_scraper)
+        assert isinstance(adapter, CorporateEventsProvider)
+
+        events = await adapter.get_corporate_events("INFY", days_back=30, reference_date=ref)
+        mock_scraper.get_corporate_events.assert_awaited_once_with("INFY", limit=30)
+        titles = [e["title"] for e in events]
+        assert "Old AGM" not in titles
+        assert "Recent Results" in titles
+        assert "Upcoming Dividend" in titles
+
+
+class TestStockEventsAgentWorkflow:
+    """Verify StockEventsAgent adapter closing and CorporateEventsProvider compatibility."""
+
+    @pytest.mark.asyncio
+    async def test_stock_events_agent_closes_owned_adapter_no_nameerror(self):
+        mock_adapter = AsyncMock()
+        mock_adapter.get_corporate_events.return_value = [
+            {
+                "title": "Interim Dividend Rs. 15",
+                "category": "dividend",
+                "description": "Interim Dividend Rs. 15 per share",
+                "date": "2026-11-24",
+                "url": "https://bseindia.com/x.pdf",
+                "symbol": "INFY",
+                "dividend_amount": 15.0,
+            }
+        ]
+        mock_adapter.close = AsyncMock()
+
+        with patch("src.agents.workflows.stock_events.BSEEventsAdapter", return_value=mock_adapter):
+            agent = StockEventsAgent()
+            events = await agent.get_events("events for INFY", symbol="INFY")
+
+        assert len(events) == 1
+        assert events[0]["dividend_amount"] == 15.0
+        mock_adapter.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_stock_events_agent_accepts_base_protocol_provider(self):
+        class MinimalEventsProvider:
+            async def get_corporate_events(self, symbol: str):
+                return [
+                    {
+                        "title": "Q2 Results",
+                        "category": None,
+                        "date": "2026-11-20",
+                        "url": "",
+                        "symbol": symbol,
+                    }
+                ]
+
+        provider = MinimalEventsProvider()
+        assert isinstance(provider, CorporateEventsProvider)
+        agent = StockEventsAgent(events_provider=provider)
+        events = await agent.get_events("events for TCS", symbol="TCS")
+        assert len(events) == 1
+        formatted = await agent.get_events_formatted("events for TCS", symbol="TCS")
+        assert "Q2 Results" in formatted

@@ -1,7 +1,8 @@
 """Tests for agent orchestrator pattern matching."""
 
-import pytest
 from unittest.mock import MagicMock
+
+import pytest
 
 from src.agents.orchestrator import AgentOrchestrator
 

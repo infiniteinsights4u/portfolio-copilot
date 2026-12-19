@@ -121,7 +121,7 @@ class JobScheduler:
             return res
 
         except Exception as e:
-            logger.error("job_execution_exception", job_name=job_name, error=str(e), exc_info=True)
+            logger.exception("job_execution_exception", job_name=job_name, error=str(e))
             iso_now = datetime.now(IST).isoformat()
             alert = await self.alerts.dispatch(
                 title=f"Scheduled Job Failed: {job_name}",

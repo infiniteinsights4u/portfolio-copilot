@@ -6,7 +6,6 @@ import re
 import uuid
 from typing import Any
 
-import pandas as pd
 import structlog
 
 from src.agents.tools.symbol_tools import extract_symbol

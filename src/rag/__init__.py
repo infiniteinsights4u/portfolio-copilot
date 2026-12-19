@@ -7,11 +7,11 @@ from src.rag.vector_store import Document, VectorStore, get_vector_store
 __all__ = [
     "Document",
     "VectorStore",
-    "get_vector_store",
     "embed_text",
     "embed_texts",
     "get_embedding_model",
-    "search_news",
     "get_news_context",
     "get_retriever",
+    "get_vector_store",
+    "search_news",
 ]

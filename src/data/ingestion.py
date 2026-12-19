@@ -3,10 +3,14 @@
 import asyncio
 from dataclasses import dataclass
 
+import structlog
+
 from src.data.scrapers.economictimes import EconomicTimesScraper
 from src.data.scrapers.moneycontrol import MoneyControlScraper, NewsArticle
 from src.rag.chunking import smart_chunk
 from src.rag.vector_store import Document, VectorStore, get_vector_store
+
+logger = structlog.get_logger(__name__)
 
 
 @dataclass
@@ -57,6 +61,7 @@ class NewsIngestionPipeline:
 
         for result in results:
             if isinstance(result, Exception):
+                logger.warning("news_source_fetch_failed", error=str(result))
                 stats.errors.append(str(result))
             else:
                 all_articles.extend(result)
@@ -101,6 +106,11 @@ class NewsIngestionPipeline:
 
                 for result in results:
                     if isinstance(result, Exception):
+                        logger.warning(
+                            "stock_news_source_fetch_failed",
+                            symbol=symbol,
+                            error=str(result),
+                        )
                         stats.errors.append(f"{symbol}: {result}")
                     else:
                         # Ensure symbol is set on all articles
@@ -176,15 +186,17 @@ if __name__ == "__main__":
 
     symbols = sys.argv[1:] if len(sys.argv) > 1 else None
 
-    print(f"Starting ingestion for: {symbols or 'latest news'}")
+    logger.info("news_ingestion_started", symbols=symbols or "latest")
     stats = asyncio.run(ingest_news(symbols))
 
-    print("\nIngestion complete:")
-    print(f"  Articles fetched: {stats.articles_fetched}")
-    print(f"  Chunks created: {stats.chunks_created}")
-    print(f"  Chunks stored: {stats.chunks_stored}")
+    logger.info(
+        "news_ingestion_complete",
+        articles_fetched=stats.articles_fetched,
+        chunks_created=stats.chunks_created,
+        chunks_stored=stats.chunks_stored,
+        error_count=len(stats.errors),
+    )
 
     if stats.errors:
-        print(f"  Errors: {len(stats.errors)}")
         for err in stats.errors[:5]:
-            print(f"    - {err}")
+            logger.warning("news_ingestion_error", error=err)

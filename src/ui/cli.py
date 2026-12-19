@@ -451,7 +451,6 @@ async def handle_fundamentals(client: KiteClient, _assistant: PortfolioAssistant
 async def handle_events(_client: KiteClient, _assistant: PortfolioAssistant) -> None:
     """Fetch and display corporate events for a stock."""
     from src.agents.workflows.stock_events import StockEventsAgent
-    from src.data.scrapers.bse import CATEGORY_COLORS
 
     symbol = Prompt.ask("Stock symbol (e.g., RELIANCE)")
     if not symbol:

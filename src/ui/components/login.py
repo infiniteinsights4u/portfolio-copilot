@@ -1,6 +1,7 @@
 """Login component for Kite OAuth flow with session health badge."""
 
 from datetime import datetime, timedelta, timezone
+
 import streamlit as st
 
 from src.mcp.kite_client import KiteClient
@@ -8,14 +9,24 @@ from src.ui.utils.async_bridge import run_async
 from src.ui.utils.session import SessionManager
 
 
-def get_ist_session_expiry_info() -> tuple[int, int, bool]:
+def get_ist_session_expiry_info(
+    current_dt: datetime | None = None,
+) -> tuple[int, int, bool]:
     """Calculate time remaining until the next 6:00 AM IST token expiration.
+
+    Args:
+        current_dt: Optional reference datetime (naive assumed IST, aware converted to IST).
 
     Returns:
         tuple of (hours_remaining, minutes_remaining, is_expiring_soon)
     """
     ist = timezone(timedelta(hours=5, minutes=30))
-    now_ist = datetime.now(ist)
+    if current_dt is None:
+        now_ist = datetime.now(ist)
+    elif current_dt.tzinfo is None:
+        now_ist = current_dt.replace(tzinfo=ist)
+    else:
+        now_ist = current_dt.astimezone(ist)
 
     # Daily Kite token expires at 6:00 AM IST
     target_today = now_ist.replace(hour=6, minute=0, second=0, microsecond=0)

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Streamlit web interface for Portfolio Copilot."""
 
-import structlog
-import streamlit as st
+from typing import Any
 
-from src.core.logging import setup_logging
+import streamlit as st
+import structlog
 
 from src.agents.orchestrator import AgentOrchestrator
+from src.core.logging import setup_logging
 from src.llm.claude import PortfolioAssistant
 from src.mcp.kite_client import KiteClient
 from src.ui.components.chat import render_chat, render_empty_chat_state
@@ -63,10 +64,10 @@ def get_kite_client() -> KiteClient:
         run_async(client.connect(), timeout=15.0)
     except TimeoutError:
         # Connection timed out, return client anyway (will retry on use)
-        log.error("kite_connect_timeout", exc_info=True)
+        log.exception("kite_connect_timeout")
     except Exception:
         # Connection failed, return client anyway (will retry on use)
-        log.error("kite_connect_failed", exc_info=True)
+        log.exception("kite_connect_failed")
     return client
 
 
@@ -96,16 +97,21 @@ def _render_pending_approvals(kite_client: KiteClient) -> None:
     if not pending:
         return
 
+    from langgraph.types import Command
+
     from src.agents.workflows.gtt_approval_workflow import create_gtt_approval_workflow
     from src.config.settings import get_settings
     from src.storage.sqlite_checkpointer import DurableSqliteSaver
     from src.ui.components.approval_drawer import render_approval_drawer
-    from langgraph.types import Command
 
     st.markdown("### 🔔 Pending GTT Approvals")
-    for item in list(pending):
-        tid = item.get("thread_id", "")
-        payload = item.get("payload", {})
+
+    def _make_on_decision(thread_id: str) -> Any:
+        """Build a decision handler bound to a specific thread_id.
+
+        Using a factory avoids late-binding of the loop variable `tid`
+        (all cards would otherwise resume the last iteration's thread).
+        """
 
         def on_decision(decision: dict[str, Any]) -> None:
             settings = get_settings()
@@ -113,8 +119,8 @@ def _render_pending_approvals(kite_client: KiteClient) -> None:
             try:
                 workflow = create_gtt_approval_workflow()
                 graph = workflow.compile(checkpointer=saver)
-                run_async(graph.ainvoke(Command(resume=decision), config={"configurable": {"thread_id": tid}}))
-                SessionManager.remove_pending_approval(tid)
+                run_async(graph.ainvoke(Command(resume=decision), config={"configurable": {"thread_id": thread_id}}))
+                SessionManager.remove_pending_approval(thread_id)
                 st.success(f"GTT decision '{decision.get('action')}' executed successfully.")
                 st.rerun()
             except Exception as exc:
@@ -122,9 +128,15 @@ def _render_pending_approvals(kite_client: KiteClient) -> None:
             finally:
                 saver.close()
 
+        return on_decision
+
+    for item in list(pending):
+        tid = item.get("thread_id", "")
+        payload = item.get("payload", {})
+
         render_approval_drawer(
             interrupt_payload=payload,
-            on_decision=on_decision,
+            on_decision=_make_on_decision(tid),
             key_prefix=f"app_top_{tid}",
         )
     st.markdown("---")

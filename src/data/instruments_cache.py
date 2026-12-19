@@ -10,7 +10,7 @@ from __future__ import annotations
 import csv
 import io
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -53,9 +53,14 @@ def is_cache_fresh(file_path: Path, current_dt: datetime | None = None) -> bool:
     if not file_path.exists():
         return False
 
-    now_ist = current_dt.astimezone(IST) if current_dt else datetime.now(IST)
+    if current_dt is None:
+        now_ist = datetime.now(IST)
+    elif current_dt.tzinfo is None:
+        now_ist = current_dt.replace(tzinfo=IST)
+    else:
+        now_ist = current_dt.astimezone(IST)
     mtime = file_path.stat().st_mtime
-    file_dt_ist = datetime.fromtimestamp(mtime, tz=timezone.utc).astimezone(IST)
+    file_dt_ist = datetime.fromtimestamp(mtime, tz=UTC).astimezone(IST)
 
     cutoff_today = datetime.combine(now_ist.date(), time(8, 30), tzinfo=IST)
 
@@ -85,12 +90,12 @@ def parse_instruments_csv(csv_content: str | io.StringIO) -> dict[tuple[str, str
             if not exchange or not tradingsymbol:
                 continue
 
-            token = int(row.get("instrument_token", 0))
+            token = int((row.get("instrument_token") or "").strip() or 0)
             exchange_token = row.get("exchange_token", "").strip()
             name = row.get("name", "").strip()
-            last_price = float(row.get("last_price", 0.0) or 0.0)
-            tick_size = float(row.get("tick_size", DEFAULT_TICK_SIZE) or DEFAULT_TICK_SIZE)
-            lot_size = int(row.get("lot_size", 1) or 1)
+            last_price = float((row.get("last_price") or "").strip() or 0.0)
+            tick_size = float((row.get("tick_size") or "").strip() or DEFAULT_TICK_SIZE)
+            lot_size = int((row.get("lot_size") or "").strip() or 1)
             instrument_type = row.get("instrument_type", "").strip().upper()
             segment = row.get("segment", "").strip().upper()
 
@@ -134,6 +139,15 @@ class InstrumentsCache:
             if resp.status_code != 200:
                 raise RuntimeError(f"Failed to fetch /instruments: HTTP {resp.status_code}")
             content = resp.text
+            headers = getattr(resp, "headers", None) or {}
+            content_type = headers.get("content-type", "") if hasattr(headers, "get") else ""
+            prefix = content.lstrip("\ufeff \t\r\n")[:64].lower()
+            if (
+                not content.strip()
+                or "html" in content_type.lower()
+                or prefix.startswith(("<!doctype", "<html", "<head", "<script", "<"))
+            ):
+                raise RuntimeError("Received HTML/empty response instead of /instruments CSV")
             self.cache_file.write_text(content, encoding="utf-8")
             return content
 

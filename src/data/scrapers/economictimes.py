@@ -244,7 +244,7 @@ class EconomicTimesScraper:
 
         # Try ISO format first
         try:
-            return datetime.fromisoformat(date_text.replace("Z", "+00:00"))
+            return datetime.fromisoformat(date_text)
         except ValueError:
             pass
 

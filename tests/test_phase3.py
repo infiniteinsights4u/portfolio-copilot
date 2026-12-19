@@ -17,15 +17,14 @@ Covers:
 
 from __future__ import annotations
 
-import time
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from src.risk.risk_guard import (
     GTTStage,
-    OrderGeometry,
     RejectionReason,
     RiskGuard,
     RiskValidationRequest,
@@ -35,7 +34,6 @@ from src.risk.risk_guard import (
     round_to_tick,
 )
 from src.storage.ledger import SQLiteLedger
-
 
 # ── 1. Dynamic NSE Tick Sizing & Precision Rounding ───────────────────────────
 
@@ -98,6 +96,28 @@ class TestNSETickSizing:
         assert is_tick_aligned(1375.05, 0.10) is False  # Off-tick for ₹0.10 band!
         assert is_tick_aligned(603.05, 0.05) is True
         assert is_tick_aligned(603.02, 0.05) is False
+        assert is_tick_aligned(10.12346, 1e-5) is True
+        assert is_tick_aligned(10.123456, 1e-5) is False
+        assert is_tick_aligned(float("nan"), 0.05) is False
+        assert is_tick_aligned(100.0, 0.0) is False
+        assert is_tick_aligned(100.0, -0.05) is False
+
+    def test_round_to_tick_scientific_notation_integer_and_invalid_tick(self) -> None:
+        """Verify scientific-notation ticks (1e-5), integer ticks, and non-positive/non-finite guards."""
+        assert round_to_tick(10.123456, 1e-5) == 10.12346
+        assert round_to_tick(10.123454, 1e-5) == 10.12345
+        assert round_to_tick(1234.6, 1.0) == 1235.0
+        assert round_to_tick(24.0, 10.0) == 20.0
+        assert round_to_tick(26.0, 10.0) == 30.0
+
+        with pytest.raises(ValueError, match="tick_size"):
+            round_to_tick(100.0, 0.0)
+        with pytest.raises(ValueError, match="tick_size"):
+            round_to_tick(100.0, -0.05)
+        with pytest.raises(ValueError, match="tick_size"):
+            round_to_tick(100.0, float("nan"))
+        with pytest.raises(ValueError, match="price"):
+            round_to_tick(float("inf"), 0.05)
 
 
 # ── 2. Zerodha Clause 1.6 Proximity Validation ─────────────────────────────────
@@ -156,6 +176,31 @@ class TestClause16Proximity:
         ok, err = rg.check_clause_1_6(39.90, cmp)
         assert ok
         assert err is None
+
+    def test_exact_50_rupee_boundary(self) -> None:
+        """Verify exact CMP = ₹50.00 requires 0.25% (₹0.125), whereas ₹49.99 requires ₹0.09."""
+        rg = RiskGuard()
+
+        # CMP = 50.00 -> 0.25% = 0.125
+        for trig in (50.10, 50.12, 49.88):
+            ok, err = rg.check_clause_1_6(trig, 50.00)
+            assert ok is False
+            assert "Clause 1.6 proximity violation" in (err or "")
+
+        for trig in (50.13, 49.87):
+            ok, err = rg.check_clause_1_6(trig, 50.00)
+            assert ok is True
+            assert err is None
+
+        # CMP = 49.99 -> sub-₹50 rule (₹0.09)
+        ok, err = rg.check_clause_1_6(50.08, 49.99)
+        assert ok is True
+        assert err is None
+
+        # Non-positive CMP rejected cleanly
+        ok, err = rg.check_clause_1_6(10.0, 0.0)
+        assert ok is False
+        assert "must be finite and > 0" in (err or "")
 
 
 # ── 3. Worked Reference Cases (Case A & Case B) ────────────────────────────────
@@ -331,6 +376,83 @@ class TestCircuitLimits:
         )
         assert geo.sl_limit == 1380.00
 
+    def test_unaligned_circuit_clamping_stays_inside_band(self) -> None:
+        """Off-tick circuits clamp sl_limit upward (ceiling) and target_limit downward (floor)."""
+        rg = RiskGuard()
+        geo = rg.compute_geometry(
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            atr=32.0,
+            tick_size=0.10,
+            lower_circuit=1380.02,
+            upper_circuit=1615.08,
+        )
+        assert geo.sl_limit == 1380.10
+        assert geo.sl_limit >= 1380.02
+        assert geo.target_limit == 1615.00
+        assert geo.target_limit <= 1615.08
+
+    def test_stage1_lower_circuit_above_sl_trigger_rejects(self) -> None:
+        """If lower_circuit > sl_trigger, clamping pushes sl_limit > sl_trigger -> reject both."""
+        rg = RiskGuard()
+        request = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1405.0,  # > sl_trigger (1396.0)
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            tick_size=0.10,
+        )
+        res = rg.validate_and_size(request)
+        assert res.is_valid is False
+        assert RejectionReason.CIRCUIT_LIMIT_BREACH in res.rejection_reasons
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res.rejection_reasons
+
+    def test_stage1_target_and_sl_limit_circuit_breaches_reject(self) -> None:
+        """Stage-1 must check sl_limit, target_trigger, and target_limit against circuit limits."""
+        rg = RiskGuard()
+        # target_trigger=1620 > upper_circuit=1600, while buy_limit=1467.3 <= 1600
+        req_tgt = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1600.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            tick_size=0.10,
+        )
+        res_tgt = rg.validate_and_size(req_tgt)
+        assert res_tgt.is_valid is False
+        assert RejectionReason.CIRCUIT_LIMIT_BREACH in res_tgt.rejection_reasons
+        assert any("target_trigger" in d for d in res_tgt.rejection_details)
+
+        # target_trigger=1600.00 <= upper_circuit=1600.00 passes, whereas target_trigger=1600.10 > 1600.00 fails
+        req_sl = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1380.0,
+            upper_circuit_limit=1616.90,
+            buy_trigger=1460.0,
+            target_trigger=1617.0,  # > upper_circuit=1616.90, while target_limit=1613.80 <= 1616.90
+            tick_size=0.10,
+        )
+        res_sl = rg.validate_and_size(req_sl)
+        assert res_sl.is_valid is False
+        assert RejectionReason.CIRCUIT_LIMIT_BREACH in res_sl.rejection_reasons
+
 
 # ── 5. Concentration & Cash Commitment Guardrails ──────────────────────────────
 
@@ -417,6 +539,47 @@ class TestConcentrationAndCashGuardrails:
         assert RejectionReason.INSUFFICIENT_CASH_PENDING_GTT in res.rejection_reasons
         assert any("Pending GTT cash commitment exceeded" in s for s in res.rejection_details)
 
+    def test_pending_stock_commits_triggers_capital_cap(self) -> None:
+        """Pending stock commits count toward the 10% single-stock cap."""
+        rg = RiskGuard()
+        request = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            pending_stock_commits=10000.0,  # + 99,776.40 > 100,000
+        )
+        res = rg.validate_and_size(request)
+        assert res.is_valid is False
+        assert RejectionReason.CAPITAL_CAP_EXCEEDED in res.rejection_reasons
+
+    def test_pending_sector_commits_triggers_sector_cap(self) -> None:
+        """Pending sector commits count toward the 25% sector concentration cap."""
+        rg = RiskGuard()
+        request = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            sector="Information Technology",
+            pending_sector_commits=160000.0,  # + 99,776.40 > 250,000
+        )
+        res = rg.validate_and_size(request)
+        assert res.is_valid is False
+        assert RejectionReason.SECTOR_CAP_EXCEEDED in res.rejection_reasons
+
 
 # ── 6. 30-Second Duplicate Order Suppression ───────────────────────────────────
 
@@ -479,6 +642,100 @@ class TestDuplicateSuppression:
         res3 = rg.validate_and_size(req3)
         assert res3.is_valid is True
 
+    def test_ledger_backed_30s_dedup_and_pending_cash_fallback(self, tmp_path: Path) -> None:
+        """Verify SQLiteLedger-backed 30s dedup across instances, excluding REJECT/DELETE rows."""
+        db_file = tmp_path / "dedup_ledger.db"
+        ledger = SQLiteLedger(db_file)
+
+        def _make_req(symbol: str = "INFY", stage: GTTStage = GTTStage.STAGE_1_BUY_DIP) -> RiskValidationRequest:
+            return RiskValidationRequest(
+                tradingsymbol=symbol,
+                stage=stage,
+                cmp=1550.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1200.0,
+                upper_circuit_limit=1900.0,
+                buy_trigger=1460.0 if stage == GTTStage.STAGE_1_BUY_DIP else 1460.0,
+                target_trigger=1620.0,
+                requested_sell_qty=68 if stage == GTTStage.STAGE_2_SELL_OCO else None,
+                existing_holding_qty=68 if stage == GTTStage.STAGE_2_SELL_OCO else 0,
+            )
+
+        # 1. REJECT and DELETE rows must NOT trigger duplicate suppression
+        ledger.log_gtt_action(
+            trigger_id=0,
+            action="REJECT",
+            stage=1,
+            tradingsymbol="INFY",
+            trigger_price=0.0,
+            limit_price=0.0,
+            quantity=0,
+            status="REJECTED_BY_USER",
+        )
+        ledger.log_gtt_action(
+            trigger_id=100,
+            action="DELETE",
+            stage=1,
+            tradingsymbol="INFY",
+            trigger_price=1460.0,
+            limit_price=1467.3,
+            quantity=68,
+            status="DRY_RUN_DELETED",
+        )
+        rg1 = RiskGuard(duplicate_window_sec=30, ledger=ledger)
+        res_allowed = rg1.validate_and_size(_make_req("INFY", GTTStage.STAGE_1_BUY_DIP))
+        assert res_allowed.is_valid is True
+
+        # Verify validate_and_size remained strictly read-only on gtt_audit_log
+        assert len(ledger.get_gtt_audit_history("INFY")) == 2
+
+        # 2. A real placement row in gtt_audit_log MUST suppress fresh RiskGuard instances within 30s
+        ledger.log_gtt_action(
+            trigger_id=101,
+            action="BUY",
+            stage=1,
+            tradingsymbol="INFY",
+            trigger_price=1460.0,
+            limit_price=1467.3,
+            quantity=68,
+            status="DRY_RUN_PLACED",
+        )
+        rg2 = RiskGuard(duplicate_window_sec=30, ledger=ledger)
+        res_dup = rg2.validate_and_size(_make_req("INFY", GTTStage.STAGE_1_BUY_DIP))
+        assert res_dup.is_valid is False
+        assert RejectionReason.DUPLICATE_ORDER_SUPPRESSED in res_dup.rejection_reasons
+
+        # Different stage or symbol is NOT suppressed by INFY Stage 1 placement
+        res_stage2 = rg2.validate_and_size(_make_req("INFY", GTTStage.STAGE_2_SELL_OCO))
+        assert res_stage2.is_valid is True
+        res_tcs = rg2.validate_and_size(_make_req("TCS", GTTStage.STAGE_1_BUY_DIP))
+        assert res_tcs.is_valid is True
+
+        # 3. Pending stock commit fallback from ledger when request.pending_stock_commits == 0.0
+        ledger.commit_pending_buy_cash("TCS", allocated_cash=10000.0, trigger_id=201)
+        rg3 = RiskGuard(duplicate_window_sec=30, ledger=ledger)
+        res_stock_cap = rg3.validate_and_size(_make_req("TCS", GTTStage.STAGE_1_BUY_DIP))
+        assert res_stock_cap.is_valid is False
+        assert RejectionReason.CAPITAL_CAP_EXCEEDED in res_stock_cap.rejection_reasons
+
+        # 4. Pending buy cash fallback from ledger when request.total_pending_buy_cash == 0.0
+        ledger.commit_pending_buy_cash("WIPRO", allocated_cash=950000.0, trigger_id=202)
+        res_cash = rg3.validate_and_size(_make_req("HDFCBANK", GTTStage.STAGE_1_BUY_DIP))
+        assert res_cash.is_valid is False
+        assert RejectionReason.INSUFFICIENT_CASH_PENDING_GTT in res_cash.rejection_reasons
+
+        # 5. M1 has_recent_gtt_proposal fast-path check
+        class _FastLedger:
+            def has_recent_gtt_proposal(self, symbol: str, stage: int, window_seconds: int = 30) -> bool:
+                return symbol == "INFY" and stage == 1 and window_seconds == 30
+
+        rg_fast = RiskGuard(duplicate_window_sec=30, ledger=_FastLedger())  # type: ignore[arg-type]
+        res_fast_dup = rg_fast.validate_and_size(_make_req("INFY", GTTStage.STAGE_1_BUY_DIP))
+        assert res_fast_dup.is_valid is False
+        assert RejectionReason.DUPLICATE_ORDER_SUPPRESSED in res_fast_dup.rejection_reasons
+
 
 # ── 7. BSE Corporate Action Blackout ───────────────────────────────────────────
 
@@ -508,6 +765,7 @@ class TestCorporateActionBlackout:
             buy_trigger=1460.0,
             target_trigger=1620.0,
             corporate_events=events,
+            current_date=today,
         )
         res = rg.validate_and_size(request)
         assert res.is_valid is False
@@ -536,6 +794,7 @@ class TestCorporateActionBlackout:
             buy_trigger=1460.0,
             target_trigger=1620.0,
             corporate_events=events,
+            current_date=today,
         )
         res = rg.validate_and_size(request)
         assert res.is_valid is False
@@ -565,6 +824,7 @@ class TestCorporateActionBlackout:
             buy_trigger=1460.0,
             target_trigger=1620.0,
             corporate_events=events,
+            current_date=today,
         )
         res = rg.validate_and_size(request)
         assert res.is_valid is False
@@ -593,9 +853,176 @@ class TestCorporateActionBlackout:
             buy_trigger=1460.0,
             target_trigger=1620.0,
             corporate_events=events,
+            current_date=today,
         )
         res = rg.validate_and_size(request)
         assert res.is_valid is True
+
+    def test_5_trading_sessions_weekend_spanning_blackout(self) -> None:
+        """5 Mon-Fri trading sessions from Thu 2026-11-26 extend through Thu 2026-12-03."""
+        rg = RiskGuard()
+        today = date(2026, 11, 26)  # Thursday
+
+        def _req(ev_date: date) -> RiskValidationRequest:
+            return RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_1_BUY_DIP,
+                cmp=1550.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1300.0,
+                upper_circuit_limit=1800.0,
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+                corporate_events=[
+                    {
+                        "category": "board_meeting",
+                        "title": "Board Meeting to consider Financial Results",
+                        "date": ev_date.isoformat(),
+                    }
+                ],
+                current_date=today,
+            )
+
+        # 4 trading sessions ahead (Wed 2026-12-02, 6 calendar days) -> blackout
+        res_4 = rg.validate_and_size(_req(date(2026, 12, 2)))
+        assert res_4.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res_4.rejection_reasons
+
+        # 5 trading sessions ahead (Thu 2026-12-03, 7 calendar days) -> blackout
+        res_5 = rg.validate_and_size(_req(date(2026, 12, 3)))
+        assert res_5.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res_5.rejection_reasons
+
+        # 6 trading sessions ahead (Fri 2026-12-04) -> outside 5-session window
+        res_6 = rg.validate_and_size(_req(date(2026, 12, 4)))
+        assert res_6.is_valid is True
+
+    def test_corporate_event_dataclass_with_datetime_date(self) -> None:
+        """CorporateEvent dataclass with datetime.date field must not raise TypeError."""
+        @dataclass
+        class _CorporateEventObj:
+            title: str
+            category: str
+            description: str
+            url: str
+            date: datetime
+            symbol: str
+
+        rg = RiskGuard()
+        today = date(2026, 11, 26)
+        ev = _CorporateEventObj(
+            title="Board Meeting for Quarterly Financial Results",
+            category="board_meeting",
+            description="Consideration of unaudited financial results",
+            url="https://www.bseindia.com/example.pdf",
+            date=datetime(2026, 11, 28, 15, 30),
+            symbol="INFY",
+        )
+        req = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            corporate_events=[ev],
+            current_date=today,
+        )
+        res = rg.validate_and_size(req)
+        assert res.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res.rejection_reasons
+
+    @pytest.mark.parametrize(
+        "title",
+        [
+            "Scheme of Amalgamation",
+            "Proposed Merger with Subsidiary",
+            "Demerger of Consumer Business",
+        ],
+    )
+    def test_amalgamation_merger_demerger_blackout(self, title: str) -> None:
+        rg = RiskGuard()
+        today = date(2026, 11, 26)
+        req = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            corporate_events=[{"category": "merger", "title": title, "date": "2026-11-28"}],
+            current_date=today,
+        )
+        res = rg.validate_and_size(req)
+        assert res.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res.rejection_reasons
+
+    def test_regex_dividend_above_2_percent_and_non_false_positives(self) -> None:
+        """Regex parses ₹ / Rs. dividends >2% while ignoring face-value and aggregate crore/lakh amounts."""
+        today = date(2026, 11, 26)  # CMP=1550 -> 2% threshold is ₹31.00
+
+        def _check(title: str, desc: str = "") -> RiskValidationResult:
+            rg = RiskGuard()
+            return rg.validate_and_size(
+                RiskValidationRequest(
+                    tradingsymbol="INFY",
+                    stage=GTTStage.STAGE_1_BUY_DIP,
+                    cmp=1550.0,
+                    atr=32.0,
+                    portfolio_capital=1000000.0,
+                    available_cash=1000000.0,
+                    lower_circuit_limit=1300.0,
+                    upper_circuit_limit=1800.0,
+                    buy_trigger=1460.0,
+                    target_trigger=1620.0,
+                    corporate_events=[
+                        {
+                            "category": "dividend",
+                            "title": title,
+                            "description": desc,
+                            "date": "2026-11-28",
+                        }
+                    ],
+                    current_date=today,
+                )
+            )
+
+        # >2% with ₹ symbol -> blackout
+        res_rupee = _check("Special Dividend of ₹40 per share")
+        assert res_rupee.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res_rupee.rejection_reasons
+
+        # >2% with Rs. symbol & face value clause -> must pick ₹35.50, not ₹10 face value
+        res_rs = _check(
+            "Interim Dividend",
+            "Rs. 35.50 per equity share of face value of ₹10 each",
+        )
+        assert res_rs.is_valid is False
+        assert RejectionReason.CORPORATE_ACTION_BLACKOUT in res_rs.rejection_reasons
+
+        # Aggregate payout Rs. 500 crore + <=2% dividend ₹15 -> must NOT false-positive
+        res_agg = _check(
+            "Interim Dividend of ₹15 per share",
+            "Total payout of Rs. 500 crore on equity shares of Face Value Rs. 10 each",
+        )
+        assert res_agg.is_valid is True
+
+        # Face value Rs. 100 alone (without per-share amount) -> must NOT false-positive
+        res_fv = _check(
+            "Dividend record date intimation",
+            "Equity shares of Face Value Rs. 100 each",
+        )
+        assert res_fv.is_valid is True
 
 
 # ── 8. Stage-2 CNC Holdings Check & Sell OCO Validation ────────────────────────
@@ -645,6 +1072,7 @@ class TestStage2HoldingsCheck:
         )
         res = rg.validate_and_size(request)
         assert res.is_valid is True
+        assert res.sizing is None
         assert res.proposal_payload is not None
         assert res.proposal_payload["type"] == "two-leg"
         assert res.proposal_payload["stage"] == GTTStage.STAGE_2_SELL_OCO.value
@@ -656,6 +1084,134 @@ class TestStage2HoldingsCheck:
         assert orders[0]["product"] == "CNC"
         assert orders[1]["transaction_type"] == "SELL"
         assert orders[1]["quantity"] == 68
+
+    def test_stage2_price_bounds_violations_rejected(self) -> None:
+        """Reject Stage-2 Sell OCO if OCO bounds (0 < sl_limit <= sl_trigger < cmp < target_limit <= target_trigger) fail."""
+        rg = RiskGuard()
+
+        # 1. sl_trigger >= cmp (1460 - 2*20 = 1420 >= 1400)
+        res_sl_high = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1400.0,
+                atr=20.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1100.0,
+                upper_circuit_limit=1700.0,
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_sl_high.is_valid is False
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res_sl_high.rejection_reasons
+
+        # 2. target_trigger <= cmp
+        res_tgt_low = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1500.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1200.0,
+                upper_circuit_limit=1800.0,
+                buy_trigger=1460.0,
+                target_trigger=1490.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_tgt_low.is_valid is False
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res_tgt_low.rejection_reasons
+
+        # 3. sl_trigger <= 0 (buy_trigger=20, atr=15 -> sl_trigger=-10)
+        res_sl_neg = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="PENNY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=20.0,
+                atr=15.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=10.0,
+                upper_circuit_limit=30.0,
+                buy_trigger=20.0,
+                target_trigger=25.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_sl_neg.is_valid is False
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res_sl_neg.rejection_reasons
+
+    def test_stage2_circuit_breach_and_clause_1_6_rejected(self) -> None:
+        """Verify Stage-2 enforces circuit limits and Clause 1.6 proximity on both legs."""
+        rg = RiskGuard()
+
+        # SL trigger below lower_circuit
+        res_lc = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1500.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1410.0,  # sl_trigger = 1396.0 < 1410.0
+                upper_circuit_limit=1800.0,
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_lc.is_valid is False
+        assert RejectionReason.CIRCUIT_LIMIT_BREACH in res_lc.rejection_reasons
+
+        # Target trigger above upper_circuit
+        res_uc = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1500.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1200.0,
+                upper_circuit_limit=1600.0,  # target_trigger = 1620.0 > 1600.0
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_uc.is_valid is False
+        assert RejectionReason.CIRCUIT_LIMIT_BREACH in res_uc.rejection_reasons
+
+        # Clause 1.6 violation on SL leg: cmp=1503.0 (0.25%=3.7575), sl_trigger=1500.0 (diff=3.0 < 3.7575)
+        res_c16 = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1503.0,
+                atr=30.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1200.0,
+                upper_circuit_limit=1800.0,
+                buy_trigger=1560.0,  # sl_trigger = 1500.0
+                target_trigger=1650.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_c16.is_valid is False
+        assert RejectionReason.CLAUSE_1_6_PROXIMITY_VIOLATION in res_c16.rejection_reasons
 
 
 # ── 9. Edge Cases & Sanity Rejections ──────────────────────────────────────────
@@ -699,3 +1255,87 @@ class TestEdgeCases:
         res = rg.validate_and_size(request)
         assert res.is_valid is False
         assert RejectionReason.INVALID_PRICE_GEOMETRY in res.rejection_reasons
+
+    @pytest.mark.parametrize(
+        "bad_tick",
+        [0.0, -0.05, 0.03, float("nan"), float("inf"), True],
+    )
+    def test_invalid_tick_size_rejected(self, bad_tick: object) -> None:
+        """Non-positive, non-finite, bool, or non-NSE tick_size emits INVALID_TICK_SIZE."""
+        rg = RiskGuard()
+        request = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1550.0,
+            atr=32.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=1300.0,
+            upper_circuit_limit=1800.0,
+            buy_trigger=1460.0,
+            target_trigger=1620.0,
+            tick_size=bad_tick,  # type: ignore[arg-type]
+        )
+        res = rg.validate_and_size(request)
+        assert res.is_valid is False
+        assert RejectionReason.INVALID_TICK_SIZE in res.rejection_reasons
+
+    def test_lagged_valid_nse_tick_size_accepted(self) -> None:
+        """Valid NSE tick size from /instruments (e.g. 0.05 at ₹1020) is accepted."""
+        rg = RiskGuard()
+        request = RiskValidationRequest(
+            tradingsymbol="INFY",
+            stage=GTTStage.STAGE_1_BUY_DIP,
+            cmp=1020.0,
+            atr=15.0,
+            portfolio_capital=1000000.0,
+            available_cash=1000000.0,
+            lower_circuit_limit=800.0,
+            upper_circuit_limit=1250.0,
+            buy_trigger=1010.0,
+            target_trigger=1100.0,
+            tick_size=0.05,
+        )
+        res = rg.validate_and_size(request)
+        assert res.is_valid is True
+        assert res.geometry is not None
+        assert res.geometry.tick_size == 0.05
+
+    def test_non_finite_or_non_positive_inputs_rejected_cleanly(self) -> None:
+        """Non-finite or non-positive cmp/atr/circuits emit INVALID_PRICE_GEOMETRY without crashing."""
+        rg = RiskGuard()
+        res_nan = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_1_BUY_DIP,
+                cmp=float("nan"),
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1300.0,
+                upper_circuit_limit=1800.0,
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+            )
+        )
+        assert res_nan.is_valid is False
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res_nan.rejection_reasons
+
+        res_inv_circ = rg.validate_and_size(
+            RiskValidationRequest(
+                tradingsymbol="INFY",
+                stage=GTTStage.STAGE_2_SELL_OCO,
+                cmp=1500.0,
+                atr=32.0,
+                portfolio_capital=1000000.0,
+                available_cash=1000000.0,
+                lower_circuit_limit=1800.0,
+                upper_circuit_limit=1200.0,  # lower > upper
+                buy_trigger=1460.0,
+                target_trigger=1620.0,
+                requested_sell_qty=10,
+                existing_holding_qty=10,
+            )
+        )
+        assert res_inv_circ.is_valid is False
+        assert RejectionReason.INVALID_PRICE_GEOMETRY in res_inv_circ.rejection_reasons

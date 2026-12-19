@@ -8,7 +8,6 @@ from src.ui.components.login import render_login
 from src.ui.components.portfolio_display import render_portfolio_summary
 from src.ui.utils.session import SessionManager
 
-
 # Quick action definitions with their agent types
 QUICK_ACTIONS = [
     {

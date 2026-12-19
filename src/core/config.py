@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
-from dotenv import load_dotenv
-
-from src.config.settings import Settings, get_settings, load_settings
-
-load_dotenv()
+from src.config.settings import Settings, get_settings, reset_settings
 
 # Environment variable names
 ENV_LLM_PROVIDER = "LLM_PROVIDER"
@@ -89,25 +84,22 @@ def set_provider(
         model: Optional model name override
     """
     global _config
-    config = get_config()
 
-    ollama_model = model if model and provider == "ollama" else config.ollama_model
-    claude_model = model if model and provider == "claude" else config.claude_model
+    overrides: dict[str, Any] = {"llm_provider": provider}
+    if model and provider == PROVIDER_OLLAMA:
+        overrides["ollama_model"] = model
+    elif model and provider == PROVIDER_CLAUDE:
+        overrides["claude_model"] = model
 
-    # Sync into global settings singleton
-    get_settings(
-        force_reload=True,
-        llm_provider=provider,
-        ollama_model=ollama_model,
-        claude_model=claude_model,
-    )
+    # Sync into global settings singleton while preserving existing CLI overrides
+    updated = get_settings(force_reload=True, **overrides)
 
     # Create a new config with updated values
     _config = LLMConfig(
         provider=provider,
-        ollama_base_url=config.ollama_base_url,
-        ollama_model=ollama_model,
-        claude_model=claude_model,
+        ollama_base_url=updated.ollama_base_url or DEFAULT_OLLAMA_BASE_URL,
+        ollama_model=updated.ollama_model or DEFAULT_OLLAMA_MODEL,
+        claude_model=updated.claude_model or DEFAULT_CLAUDE_MODEL,
     )
 
 
@@ -118,3 +110,4 @@ def reset_config() -> None:
     """
     global _config
     _config = None
+    reset_settings()

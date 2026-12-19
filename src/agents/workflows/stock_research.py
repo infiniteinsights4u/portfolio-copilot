@@ -87,7 +87,7 @@ async def check_holdings_node(
             "steps_completed": ["check_holdings"],
         }
     except Exception as e:
-        log.error("holdings_check_error", symbol=symbol, error=str(e), exc_info=True)
+        log.exception("holdings_check_error", symbol=symbol, error=str(e))
         return {
             "holdings_position": None,
             "steps_completed": ["check_holdings"],
@@ -119,7 +119,7 @@ async def get_price_node(
             "steps_completed": ["get_price"],
         }
     except Exception:
-        log.error("price_fetch_error", symbol=symbol, exc_info=True)
+        log.exception("price_fetch_error", symbol=symbol)
         return {
             "current_price": None,
             "steps_completed": ["get_price"],

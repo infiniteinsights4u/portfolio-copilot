@@ -8,7 +8,7 @@ import httpx
 
 from src.core.config import get_config
 from src.core.observability import trace_llm_call
-from src.llm.base import CompletionResponse, StreamEvent, ToolCall
+from src.llm.base import CompletionResponse, StreamEvent
 from src.llm.tool_parser import format_tools_as_prompt, parse_tool_calls_from_text
 
 
@@ -41,7 +41,7 @@ class OllamaProvider:
     async def __aenter__(self) -> "OllamaProvider":
         return self
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         await self.close()
 
     def _build_messages(

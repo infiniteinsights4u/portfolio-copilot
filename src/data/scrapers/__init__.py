@@ -4,6 +4,6 @@ from src.data.scrapers.economictimes import EconomicTimesScraper
 from src.data.scrapers.moneycontrol import MoneyControlScraper
 
 __all__ = [
-    "MoneyControlScraper",
     "EconomicTimesScraper",
+    "MoneyControlScraper",
 ]

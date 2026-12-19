@@ -81,7 +81,7 @@ class ScreenerScraper:
         await self.close()
 
     async def get_fundamentals(self, symbol: str) -> FundamentalData:
-        """Fetch fundamental data for a stock.
+        """Fetch fundamental data for a stock (preferring consolidated financials).
 
         Args:
             symbol: Stock symbol (e.g., "RELIANCE", "TCS")
@@ -89,25 +89,78 @@ class ScreenerScraper:
         Returns:
             FundamentalData with all available metrics
         """
-        url = f"{COMPANY_URL}/{symbol.upper()}/"
+        clean_symbol = symbol.strip().upper()
+        consolidated_url = f"{COMPANY_URL}/{clean_symbol}/consolidated/"
+        standalone_url = f"{COMPANY_URL}/{clean_symbol}/"
+        used_consolidated = True
 
         try:
-            response = await self._client.get(url)
+            response = await self._client.get(consolidated_url)
 
-            if response.status_code == 404:
+            if response.status_code in (403, 429):
                 return FundamentalData(
-                    symbol=symbol,
-                    error=f"Stock {symbol} not found on Screener.in",
+                    symbol=clean_symbol,
+                    error=f"HTTP {response.status_code} rate limit/forbidden from Screener.in",
                 )
 
+            if response.status_code == 404:
+                used_consolidated = False
+                response = await self._client.get(standalone_url)
+                if response.status_code in (403, 429):
+                    return FundamentalData(
+                        symbol=clean_symbol,
+                        error=f"HTTP {response.status_code} rate limit/forbidden from Screener.in",
+                    )
+                if response.status_code == 404:
+                    return FundamentalData(
+                        symbol=clean_symbol,
+                        error=f"Stock {clean_symbol} not found on Screener.in",
+                    )
+
             response.raise_for_status()
+            data = self._parse_html(response.text, clean_symbol)
+
+            # Standalone-only companies sometimes return an empty consolidated shell
+            if used_consolidated and not self._has_any_core_ratio(data):
+                standalone_resp = await self._client.get(standalone_url)
+                if standalone_resp.status_code in (403, 429):
+                    return FundamentalData(
+                        symbol=clean_symbol,
+                        error=f"HTTP {standalone_resp.status_code} rate limit/forbidden from Screener.in",
+                    )
+                if standalone_resp.status_code == 200:
+                    standalone_data = self._parse_html(standalone_resp.text, clean_symbol)
+                    if self._has_any_core_ratio(standalone_data) or standalone_data.name:
+                        return standalone_data
+                elif standalone_resp.status_code != 404:
+                    standalone_resp.raise_for_status()
+
+            return data
 
         except httpx.HTTPError as e:
-            return FundamentalData(symbol=symbol, error=str(e))
+            return FundamentalData(symbol=clean_symbol, error=str(e))
 
-        soup = BeautifulSoup(response.text, "lxml")
+    @staticmethod
+    def _has_any_core_ratio(data: FundamentalData) -> bool:
+        """Return True if any core valuation/profitability metric was parsed > 0."""
+        return any(
+            val > 0
+            for val in (
+                data.market_cap,
+                data.current_price,
+                data.pe_ratio,
+                data.roe,
+                data.roce,
+                data.pb_ratio,
+                data.book_value,
+            )
+        )
 
-        data = FundamentalData(symbol=symbol.upper())
+    def _parse_html(self, html_text: str, symbol: str) -> FundamentalData:
+        """Parse Screener.in HTML text into FundamentalData."""
+        soup = BeautifulSoup(html_text, "lxml")
+
+        data = FundamentalData(symbol=symbol)
 
         # Extract company name
         name_elem = soup.select_one("h1.margin-0")
@@ -130,13 +183,10 @@ class ScreenerScraper:
 
     def _extract_key_ratios(self, soup: BeautifulSoup, data: FundamentalData) -> None:
         """Extract key ratios from the top ratios section."""
-        # Find all ratio items in the top section
-        ratio_items = soup.select("li.flex.flex-space-between span")
-
-        # Also check the main ratios section
         ratios_section = soup.select_one("#top-ratios")
-        if ratios_section:
-            ratio_items.extend(ratios_section.select("li span"))
+        li_items = ratios_section.select("li") if ratios_section else []
+        if not li_items:
+            li_items = soup.select("li.flex.flex-space-between")
 
         # Map ratio names to attributes
         ratio_map = {
@@ -156,16 +206,24 @@ class ScreenerScraper:
             "52 week low": ("low_52w", self._parse_number),
         }
 
-        # Process ratio list items
-        for i in range(0, len(ratio_items) - 1, 2):
-            name_elem = ratio_items[i]
-            value_elem = ratio_items[i + 1] if i + 1 < len(ratio_items) else None
+        # Process each ratio <li> independently so nested <span class="number"> never shifts pairing
+        for li in li_items:
+            name_elem = li.select_one("span.name")
+            value_elem = li.select_one("span.value")
+            if name_elem is None or value_elem is None:
+                direct_spans = li.find_all("span", recursive=False)
+                if len(direct_spans) >= 2:
+                    name_elem, value_elem = direct_spans[0], direct_spans[1]
+                else:
+                    all_spans = li.select("span")
+                    if len(all_spans) >= 2:
+                        name_elem, value_elem = all_spans[0], all_spans[1]
 
-            if not value_elem:
+            if not name_elem or not value_elem:
                 continue
 
             name = name_elem.get_text(strip=True).lower()
-            value_text = value_elem.get_text(strip=True)
+            value_text = value_elem.get_text(" ", strip=True)
 
             for key, (attr, parser) in ratio_map.items():
                 if key in name:
@@ -188,17 +246,17 @@ class ScreenerScraper:
     def _extract_warehouse_data(self, warehouse: BeautifulSoup, data: FundamentalData) -> None:
         """Extract data from warehouse section."""
         # Look for specific data points
-        text = warehouse.get_text()
+        text = re.sub(r"\s+", " ", warehouse.get_text(" "))
 
         # Revenue growth
-        growth_match = re.search(r"Sales growth.*?([+-]?\s*\d+\.?\d*)\s*%", text)
+        growth_match = re.search(r"Sales growth.*?([+-]?\s*\d+\.?\d*)\s*%", text, re.DOTALL)
         if growth_match:
-            data.revenue_growth_3yr = float(growth_match.group(1))
+            data.revenue_growth_3yr = float(re.sub(r"\s+", "", growth_match.group(1)))
 
         # Profit growth
-        profit_match = re.search(r"Profit growth.*?([+-]?\s*\d+\.?\d*)\s*%", text)
+        profit_match = re.search(r"Profit growth.*?([+-]?\s*\d+\.?\d*)\s*%", text, re.DOTALL)
         if profit_match:
-            data.profit_growth_3yr = float(profit_match.group(1))
+            data.profit_growth_3yr = float(re.sub(r"\s+", "", profit_match.group(1)))
 
     def _extract_pros_cons(self, soup: BeautifulSoup, data: FundamentalData) -> None:
         """Extract pros and cons sections."""

@@ -37,7 +37,6 @@ from src.ui.components.approval_drawer import (
     validate_user_overrides,
 )
 
-
 # ── 1. Durable SQLite Checkpointer Tests ──────────────────────────────────────
 
 

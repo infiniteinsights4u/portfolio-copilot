@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import structlog
 
@@ -66,7 +67,7 @@ class TradeAuditLogger:
         self._ensure_secure_permissions()
 
         event_payload = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "event_type": event_type.upper(),
             "tradingsymbol": tradingsymbol.upper(),
             "action": action.upper(),
@@ -80,6 +81,7 @@ class TradeAuditLogger:
 
         with open(self.log_path, mode="a", encoding="utf-8") as f:
             f.write(line)
+            f.flush()
 
         logger.info(
             "trade_event_audited",
@@ -107,6 +109,9 @@ class TradeAuditLogger:
                             continue
         except OSError as e:
             logger.error("read_audit_log_failed", error=str(e))
+            return []
+
+        if limit <= 0:
             return []
 
         return events[-limit:]

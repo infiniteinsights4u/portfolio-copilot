@@ -1,5 +1,7 @@
 """Chat interface component."""
 
+from typing import Any
+
 import streamlit as st
 
 from src.agents.orchestrator import AgentOrchestrator
@@ -235,8 +237,6 @@ def _render_events_table(events: list[dict]) -> None:
     Args:
         events: List of event dicts with title, category, date, url, symbol
     """
-    import pandas as pd
-    from src.data.scrapers.bse import CATEGORY_COLORS
 
     if not events:
         st.info("No corporate events found.")

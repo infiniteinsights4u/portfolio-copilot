@@ -1,0 +1,22 @@
+C:\tools\llama-cpp\llama-server.exe `
+  -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL `
+  --no-mmproj `
+  --alias qwen4-35b-a3b `
+  --host 127.0.0.1 --port 8080 `
+  -ngl 99 `
+  -cmoe `
+  --moe-cache-fit `
+  -fitt 512 `
+  --load-mode none --lazy-mode on `
+  -ot per_layer_token_embd=CPU `
+  -t 8 -tb 8 `
+  -c 65536 `
+  -np 1 `
+  --cache-ram 10240 `
+  -b 2048 -ub 2048 `
+  -fa on `
+  -ctk q8_0 -ctv q8_0 `
+  --jinja `
+  --reasoning-format deepseek `
+  --no-reasoning-preserve `
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
